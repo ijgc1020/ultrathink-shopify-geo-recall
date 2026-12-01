@@ -3,7 +3,8 @@ main = "src/index.js"
 compatibility_date = "2026-01-01"
 
 [vars]
-ULTRATHINK_API_BASE = "https://ultrathink-api-gateway.ijgc1020pr.workers.dev"
+ULTRATHINK_API_BASE = "https://api.eurocompliancestudio.com"
 SHOPIFY_API_KEY = "c0e7a4105741812ff095e69ed281f8ab"
+SHOPIFY_API_VERSION = "2026-01"
 PRO_PRICE_USD = "14.00"
 TRIAL_DAYS = "7"

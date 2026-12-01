@@ -1,13 +1,15 @@
-/** Constant-time Shopify HMAC-SHA256 OAuth & Webhook cryptographic verifiers (WebCrypto, zero deps). */
+/** Constant-time Shopify HMAC-SHA256 OAuth, Webhook, App Bridge JWT, and AES-GCM cookie crypto (WebCrypto, zero deps). */
 
 const SHOP_DOMAIN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/i;
+const CLOCK_SKEW_SEC = 5;
+const IV_BYTES = 12;
 
 export function isValidShopDomain(shop) {
   return SHOP_DOMAIN_RE.test(String(shop || '').trim());
 }
 
 function timingSafeEqualBytes(a, b) {
-  if (a.length !== b.length) return false;
+  if (!a || !b || a.length !== b.length) return false;
   let diff = 0;
   for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
   return diff === 0;
@@ -32,11 +34,28 @@ function base64ToBytes(b64) {
   }
 }
 
+function base64UrlToBytes(b64u) {
+  const norm = String(b64u || '').replace(/-/g, '+').replace(/_/g, '/');
+  const pad = norm.length % 4 === 0 ? '' : '='.repeat(4 - (norm.length % 4));
+  return base64ToBytes(norm + pad);
+}
+
+function bytesToBase64Url(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
 async function computeHmacSha256(secret, message) {
   const enc = new TextEncoder();
   const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const sig = await crypto.subtle.sign('HMAC', key, enc.encode(message));
   return new Uint8Array(sig);
+}
+
+async function deriveAesKey(secret) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`ut-shopify-aes:${secret}`));
+  return crypto.subtle.importKey('raw', digest, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
 }
 
 /** Verify Shopify Webhook `X-Shopify-Hmac-Sha256` (base64) in constant time. */
@@ -63,4 +82,71 @@ export async function verifyOAuthHmac(searchParams, secret) {
   const message = pairs.map(([k, v]) => `${k}=${v}`).join('&');
   const expected = await computeHmacSha256(secret, message);
   return timingSafeEqualBytes(expected, supplied);
+}
+
+/** Verify Shopify App Bridge Session Token JWT (HS256 signed with SHOPIFY_API_SECRET). */
+export async function verifySessionTokenJwt(jwt, apiKey, secret, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!jwt || !apiKey || !secret) return null;
+  const parts = String(jwt).trim().split('.');
+  if (parts.length !== 3) return null;
+  const [hdrB64, payB64, sigB64] = parts;
+  const sigBytes = base64UrlToBytes(sigB64);
+  if (!sigBytes) return null;
+  const expected = await computeHmacSha256(secret, `${hdrB64}.${payB64}`);
+  if (!timingSafeEqualBytes(expected, sigBytes)) return null;
+  try {
+    const hdr = JSON.parse(new TextDecoder().decode(base64UrlToBytes(hdrB64)));
+    if (hdr?.alg !== 'HS256') return null;
+    const payload = JSON.parse(new TextDecoder().decode(base64UrlToBytes(payB64)));
+    if (payload?.aud !== apiKey) return null;
+    if (typeof payload.exp !== 'number' || payload.exp <= nowSec - CLOCK_SKEW_SEC) return null;
+    if (typeof payload.nbf === 'number' && payload.nbf > nowSec + CLOCK_SKEW_SEC) return null;
+    const destUrl = new URL(String(payload.dest || ''));
+    if (destUrl.protocol !== 'https:' || !isValidShopDomain(destUrl.hostname)) return null;
+    return { shop: destUrl.hostname.toLowerCase(), sub: String(payload.sub || ''), iss: String(payload.iss || ''), dest: destUrl.origin };
+  } catch {
+    return null;
+  }
+}
+
+/** Seal short-lived shop access token payload into an authenticated AES-GCM cookie value. */
+export async function sealTokenCookie(payload, secret) {
+  const key = await deriveAesKey(secret);
+  const iv = crypto.getRandomValues(new Uint8Array(IV_BYTES));
+  const plain = new TextEncoder().encode(JSON.stringify(payload));
+  const cipher = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plain));
+  return `v1.${bytesToBase64Url(iv)}.${bytesToBase64Url(cipher)}`;
+}
+
+/** Open and verify an AES-GCM sealed cookie value; returns null on tamper or expiry. */
+export async function openTokenCookie(value, secret, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!value || !secret) return null;
+  const parts = String(value).trim().split('.');
+  if (parts.length !== 3 || parts[0] !== 'v1') return null;
+  const iv = base64UrlToBytes(parts[1]);
+  const cipher = base64UrlToBytes(parts[2]);
+  if (!iv || iv.length !== IV_BYTES || !cipher) return null;
+  try {
+    const key = await deriveAesKey(secret);
+    const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, cipher);
+    const data = JSON.parse(new TextDecoder().decode(plain));
+    if (!data?.shop || !isValidShopDomain(data.shop) || typeof data.exp !== 'number' || data.exp <= nowSec) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+export function readCookie(cookieHeader, name) {
+  for (const part of String(cookieHeader || '').split(';')) {
+    const idx = part.indexOf('=');
+    if (idx < 0) continue;
+    if (part.slice(0, idx).trim() === name) return decodeURIComponent(part.slice(idx + 1).trim());
+  }
+  return '';
+}
+
+export function randomHex(byteLen = 16) {
+  const b = crypto.getRandomValues(new Uint8Array(byteLen));
+  return [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
 }

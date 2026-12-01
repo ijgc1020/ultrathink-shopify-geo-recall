@@ -1,6 +1,30 @@
-/** Shopify Storefront /llms.txt AI-Shopping Generator + Direct EU GPSR / US CPSC / FR RappelConso Recall Shield. */
+/** Shopify Storefront + Admin GraphQL /llms.txt AI-Shopping Generator & Direct EU GPSR / US CPSC / FR RappelConso Recall Shield. */
 
 const PUBLIC_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+const DEFAULT_API_VERSION = '2026-01';
+const ADMIN_PRODUCTS_QUERY = `query UltrathinkCatalogScan {
+  products(first: 50, sortKey: UPDATED_AT, reverse: true) {
+    edges {
+      node {
+        id
+        handle
+        title
+        vendor
+        status
+        variants(first: 10) {
+          edges {
+            node {
+              price
+              sku
+              barcode
+              inventoryQuantity
+            }
+          }
+        }
+      }
+    }
+  }
+}`;
 
 export function sanitizeStoreDomain(raw) {
   const dom = String(raw || '')
@@ -38,16 +62,93 @@ export function buildBillingMutation(returnUrl, priceUsd = '14.00', trialDays = 
   };
 }
 
+/** Exchange Shopify App Bridge Session JWT for an Admin API access token (Shopify Managed Install Token Exchange). */
+export async function exchangeShopifySessionToken(shop, sessionJwt, apiKey, apiSecret) {
+  const resp = await fetch(`https://${shop}/admin/oauth/access_token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({
+      client_id: apiKey,
+      client_secret: apiSecret,
+      grant_type: 'urn:ietf:params:oauth:grant-type:token-exchange',
+      subject_token: sessionJwt,
+      subject_token_type: 'urn:ietf:params:oauth:token-type:id_token',
+      requested_token_type: 'urn:shopify:params:oauth:token-type:online-access-token',
+    }),
+  });
+  if (!resp.ok) throw new Error(`Shopify token exchange failed (${resp.status})`);
+  const data = await resp.json();
+  if (!data?.access_token) throw new Error('Shopify token exchange returned no access_token');
+  return data.access_token;
+}
+
+/** Exchange classic OAuth authorization code for a Shopify Admin access token. */
+export async function exchangeOAuthCode(shop, code, apiKey, apiSecret) {
+  const resp = await fetch(`https://${shop}/admin/oauth/access_token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json' },
+    body: JSON.stringify({ client_id: apiKey, client_secret: apiSecret, code }),
+  });
+  if (!resp.ok) throw new Error(`Shopify OAuth token exchange failed (${resp.status})`);
+  const data = await resp.json();
+  if (!data?.access_token) throw new Error('Shopify OAuth exchange returned no access_token');
+  return data.access_token;
+}
+
+/** Execute Shopify Admin GraphQL billing mutation and return Merchant confirmationUrl. */
+export async function createProSubscription(shop, accessToken, returnUrl, priceUsd = '14.00', trialDays = 7, apiVersion = DEFAULT_API_VERSION) {
+  const payload = buildBillingMutation(returnUrl, priceUsd, trialDays);
+  const resp = await fetch(`https://${shop}/admin/api/${apiVersion}/graphql.json`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-shopify-access-token': accessToken },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(`Shopify Billing GraphQL failed (${resp.status})`);
+  const json = await resp.json();
+  const out = json?.data?.appSubscriptionCreate;
+  return {
+    confirmationUrl: out?.confirmationUrl || null,
+    subscriptionId: out?.appSubscription?.id || null,
+    status: out?.appSubscription?.status || null,
+    userErrors: out?.userErrors || json?.errors || [],
+  };
+}
+
+/** Fetch authenticated merchant catalog products (including GTIN/EAN barcodes!) via Shopify Admin GraphQL. */
+export async function fetchAdminProducts(shop, accessToken, apiVersion = DEFAULT_API_VERSION) {
+  const resp = await fetch(`https://${shop}/admin/api/${apiVersion}/graphql.json`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-shopify-access-token': accessToken },
+    body: JSON.stringify({ query: ADMIN_PRODUCTS_QUERY }),
+  });
+  if (!resp.ok) return [];
+  const data = await resp.json();
+  const edges = data?.data?.products?.edges || [];
+  return edges.map(({ node }) => ({
+    id: node.id,
+    handle: node.handle,
+    title: node.title,
+    vendor: node.vendor || '',
+    status: node.status || 'ACTIVE',
+    variants: (node.variants?.edges || []).map((ve) => ({
+      price: ve.node.price || '0',
+      sku: ve.node.sku || '',
+      barcode: ve.node.barcode || '',
+      available: typeof ve.node.inventoryQuantity === 'number' ? ve.node.inventoryQuantity > 0 : true,
+    })),
+  }));
+}
+
 /** Generate an AI-Shopping spec-compliant /llms.txt Markdown index from Shopify catalog products. */
 export function generateStoreLlmsTxt(domain, products) {
   const lines = [
     `# ${domain} — AI Shopping & Product Catalog Index`,
     '',
-    `> Structured catalog feed generated by Ultrathink GEO & Recall Shield for ChatGPT Shopping, Perplexity, and Claude.`,
+    `> Structured catalog feed generated by Ultrathink GEO & Recall Shield (https://shopify.eurocompliancestudio.com) for ChatGPT Shopping, Perplexity, and Claude.`,
     '',
     `## Featured Catalog (${products.length} Products)`,
   ];
-  for (const p of products.slice(0, 40)) {
+  for (const p of products.slice(0, 50)) {
     const prices = (p.variants || []).map((v) => Number(v.price || 0)).filter((n) => Number.isFinite(n) && n > 0);
     const priceStr = prices.length ? `$${Math.min(...prices).toFixed(2)}` : 'See store';
     const avail = (p.variants || []).some((v) => v.available !== false) ? 'In Stock' : 'Out of Stock';
@@ -58,14 +159,14 @@ export function generateStoreLlmsTxt(domain, products) {
 }
 
 /** Fetch live official FR RappelConso (GTIN) + US CPSC safety recalls directly (avoids CF Worker-to-Worker Error 1042). */
-async function fetchDirectGlobalRecalls() {
+export async function fetchDirectGlobalRecalls() {
   const sinceIso = new Date(Date.now() - 180 * 86_400_000).toISOString().slice(0, 10);
   const [frResp, usResp] = await Promise.all([
     fetch('https://data.economie.gouv.fr/api/explore/v2.1/catalog/datasets/rappelconso-v2-gtin-espaces/records?limit=25&order_by=date_publication%20desc', {
-      headers: { accept: 'application/json', 'user-agent': 'UltrathinkShopifyApp/1.1' },
+      headers: { accept: 'application/json', 'user-agent': 'UltrathinkShopifyApp/1.2' },
     }).catch(() => null),
     fetch(`https://www.saferproducts.gov/RestWebServices/Recall?format=json&RecallDateStart=${sinceIso}`, {
-      headers: { accept: 'application/json', 'user-agent': 'UltrathinkShopifyApp/1.1' },
+      headers: { accept: 'application/json', 'user-agent': 'UltrathinkShopifyApp/1.2' },
     }).catch(() => null),
   ]);
 
@@ -103,6 +204,37 @@ async function fetchDirectGlobalRecalls() {
   return out;
 }
 
+/** Match product catalog barcodes (GTIN/EAN/UPC), SKUs, and brand titles against global safety recalls. */
+export function matchCatalogRecalls(products, recalls) {
+  const flaggedSkus = [];
+  for (const p of products) {
+    const codes = (p.variants || [])
+      .flatMap((v) => [v.barcode, v.sku])
+      .map((c) => String(c || '').replace(/\D/g, ''))
+      .filter((s) => s.length >= 8);
+    const titleLow = String(p.title || '').toLowerCase();
+    const vendorLow = String(p.vendor || '').toLowerCase();
+    for (const rec of recalls) {
+      const gtin = String(rec.gtin || '').replace(/\D/g, '');
+      const brandLow = String(rec.brand || '').toLowerCase().trim();
+      const gtinMatch = gtin.length >= 8 && codes.some((s) => s.includes(gtin) || gtin.includes(s));
+      const brandMatch = brandLow.length >= 4 && (vendorLow === brandLow || titleLow.includes(brandLow));
+      if (gtinMatch || brandMatch) {
+        flaggedSkus.push({
+          product_id: String(p.id || ''),
+          product_title: p.title || '',
+          match_reason: gtinMatch ? `GTIN Match (${gtin})` : `Brand Recall Overlap (${rec.brand})`,
+          recall_source: rec.source,
+          recall_reference: rec.reference,
+          recall_product: rec.product,
+          official_url: rec.official_url,
+        });
+      }
+    }
+  }
+  return flaggedSkus;
+}
+
 /** Parse Shopify product handles from sitemap_products_1.xml when /products.json is disabled or bot-walled. */
 function parseProductsFromSitemap(xml) {
   const out = [];
@@ -118,30 +250,41 @@ function parseProductsFromSitemap(xml) {
       handle,
       title: title || handle.replace(/-/g, ' '),
       vendor: '',
-      variants: [{ price: '0', available: true, sku: '' }],
+      variants: [{ price: '0', available: true, sku: '', barcode: '' }],
     });
   }
   return out;
 }
 
 /** Run live GEO + Direct EU GPSR / US CPSC / FR RappelConso GTIN Recall Shield scan for a Shopify store. */
-export async function scanShopifyStore(rawDomain) {
+export async function scanShopifyStore(rawDomain, options = {}) {
   const domain = sanitizeStoreDomain(rawDomain);
   const stdHeaders = { 'accept-language': 'en-US,en;q=0.9', accept: 'application/json,text/xml,*/*' };
+  const apiVersion = options.apiVersion || DEFAULT_API_VERSION;
 
-  const [prodResp, llmsResp, recalls] = await Promise.all([
-    fetch(`https://${domain}/products.json?limit=25`, { headers: stdHeaders }).catch(() => null),
+  const [llmsResp, recalls] = await Promise.all([
     fetch(`https://${domain}/llms.txt`, { headers: stdHeaders }).catch(() => null),
     fetchDirectGlobalRecalls(),
   ]);
 
   let products = [];
-  let catalogSource = 'products_json';
-  if (prodResp && prodResp.ok) {
-    try {
-      const pj = await prodResp.json();
-      products = Array.isArray(pj?.products) ? pj.products : [];
-    } catch {}
+  let catalogSource = 'none';
+  let prodStatus = 0;
+
+  if (options.accessToken) {
+    products = await fetchAdminProducts(domain, options.accessToken, apiVersion);
+    if (products.length) catalogSource = 'shopify_admin_graphql';
+  }
+  if (!products.length) {
+    const prodResp = await fetch(`https://${domain}/products.json?limit=25`, { headers: stdHeaders }).catch(() => null);
+    prodStatus = prodResp?.status || 0;
+    if (prodResp && prodResp.ok) {
+      try {
+        const pj = await prodResp.json();
+        products = Array.isArray(pj?.products) ? pj.products : [];
+        if (products.length) catalogSource = 'products_json';
+      } catch {}
+    }
   }
   if (!products.length) {
     const smResp = await fetch(`https://${domain}/sitemap_products_1.xml`, { headers: stdHeaders }).catch(() => null);
@@ -157,37 +300,15 @@ export async function scanShopifyStore(rawDomain) {
     hasLlmsTxt = txt.trim().length > 20 && !/<html/i.test(txt.slice(0, 200));
   }
 
-  const flaggedSkus = [];
-  for (const p of products) {
-    const skus = (p.variants || []).map((v) => String(v.sku || '').replace(/\D/g, '')).filter((s) => s.length >= 8);
-    const titleLow = String(p.title || '').toLowerCase();
-    const vendorLow = String(p.vendor || '').toLowerCase();
-    for (const rec of recalls) {
-      const gtin = String(rec.gtin || '').replace(/\D/g, '');
-      const brandLow = String(rec.brand || '').toLowerCase().trim();
-      const gtinMatch = gtin.length >= 8 && skus.some((s) => s.includes(gtin) || gtin.includes(s));
-      const brandMatch = brandLow.length >= 4 && (vendorLow === brandLow || titleLow.includes(brandLow));
-      if (gtinMatch || brandMatch) {
-        flaggedSkus.push({
-          product_id: String(p.id || ''),
-          product_title: p.title || '',
-          match_reason: gtinMatch ? `GTIN Match (${gtin})` : `Brand Recall Overlap (${rec.brand})`,
-          recall_source: rec.source,
-          recall_reference: rec.reference,
-          recall_product: rec.product,
-          official_url: rec.official_url,
-        });
-      }
-    }
-  }
-
+  const flaggedSkus = matchCatalogRecalls(products, recalls);
   const llmsDraft = generateStoreLlmsTxt(domain, products);
   const geoScore = Math.min(100, 35 + (hasLlmsTxt ? 35 : 0) + (products.length > 0 ? 20 : 0) + (flaggedSkus.length === 0 ? 10 : 0));
 
   return {
     store_domain: domain,
+    authenticated_admin: Boolean(options.accessToken && catalogSource === 'shopify_admin_graphql'),
     catalog_source: catalogSource,
-    products_http_status: prodResp?.status || 0,
+    products_http_status: prodStatus,
     products_scanned: products.length,
     has_llms_txt: hasLlmsTxt,
     ai_shopping_geo_score: geoScore,
