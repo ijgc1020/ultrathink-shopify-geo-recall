@@ -1,4 +1,4 @@
-/** Shopify Storefront /llms.txt AI-Shopping Generator + EU GPSR / US CPSC / FR RappelConso Recall Shield. */
+/** Shopify Storefront /llms.txt AI-Shopping Generator + Direct EU GPSR / US CPSC / FR RappelConso Recall Shield. */
 
 const PUBLIC_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
 
@@ -57,21 +57,98 @@ export function generateStoreLlmsTxt(domain, products) {
   return lines.join('\n') + '\n';
 }
 
-/** Run live GEO + EU GPSR / US CPSC / FR RappelConso GTIN Recall Shield scan for a Shopify store. */
-export async function scanShopifyStore(rawDomain, apiBase) {
+/** Fetch live official FR RappelConso (GTIN) + US CPSC safety recalls directly (avoids CF Worker-to-Worker Error 1042). */
+async function fetchDirectGlobalRecalls() {
+  const sinceIso = new Date(Date.now() - 180 * 86_400_000).toISOString().slice(0, 10);
+  const [frResp, usResp] = await Promise.all([
+    fetch('https://data.economie.gouv.fr/api/explore/v2.1/catalog/datasets/rappelconso-v2-gtin-espaces/records?limit=25&order_by=date_publication%20desc', {
+      headers: { accept: 'application/json', 'user-agent': 'UltrathinkShopifyApp/1.1' },
+    }).catch(() => null),
+    fetch(`https://www.saferproducts.gov/RestWebServices/Recall?format=json&RecallDateStart=${sinceIso}`, {
+      headers: { accept: 'application/json', 'user-agent': 'UltrathinkShopifyApp/1.1' },
+    }).catch(() => null),
+  ]);
+
+  const out = [];
+  if (frResp && frResp.ok) {
+    try {
+      const j = await frResp.json();
+      for (const r of j?.results || []) {
+        out.push({
+          source: 'FR_RAPPELCONSO',
+          reference: r.numero_fiche || '',
+          brand: r.marque_produit || '',
+          product: r.libelle || '',
+          gtin: String(r.gtin || ''),
+          official_url: r.lien_vers_la_fiche_rappel || '',
+        });
+      }
+    } catch {}
+  }
+  if (usResp && usResp.ok) {
+    try {
+      const arr = await usResp.json();
+      for (const r of (Array.isArray(arr) ? arr : []).slice(0, 15)) {
+        out.push({
+          source: 'US_CPSC',
+          reference: String(r.RecallNumber || r.RecallID || ''),
+          brand: r.Manufacturers?.[0]?.Name || '',
+          product: r.Title || r.Products?.[0]?.Name || '',
+          gtin: '',
+          official_url: r.URL || '',
+        });
+      }
+    } catch {}
+  }
+  return out;
+}
+
+/** Parse Shopify product handles from sitemap_products_1.xml when /products.json is disabled or bot-walled. */
+function parseProductsFromSitemap(xml) {
+  const out = [];
+  for (const m of [...String(xml || '').matchAll(/<url>([\s\S]*?)<\/url>/g)].slice(0, 25)) {
+    const blk = m[1];
+    const loc = blk.match(/<loc>([^<]+)<\/loc>/i)?.[1] || '';
+    const title = blk.match(/<image:title>([\s\S]*?)<\/image:title>/i)?.[1]?.replace(/<!\[CDATA\[|\]\]>/g, '').trim() || '';
+    const pm = loc.match(/\/products\/([^/?#]+)/i);
+    if (!pm) continue;
+    const handle = pm[1];
+    out.push({
+      id: handle,
+      handle,
+      title: title || handle.replace(/-/g, ' '),
+      vendor: '',
+      variants: [{ price: '0', available: true, sku: '' }],
+    });
+  }
+  return out;
+}
+
+/** Run live GEO + Direct EU GPSR / US CPSC / FR RappelConso GTIN Recall Shield scan for a Shopify store. */
+export async function scanShopifyStore(rawDomain) {
   const domain = sanitizeStoreDomain(rawDomain);
-  const [prodResp, llmsResp, recallResp] = await Promise.all([
-    fetch(`https://${domain}/products.json?limit=25`, { headers: { 'user-agent': 'UltrathinkShopifyApp/1.0', accept: 'application/json' } }).catch(() => null),
-    fetch(`https://${domain}/llms.txt`, { headers: { 'user-agent': 'UltrathinkShopifyApp/1.0' } }).catch(() => null),
-    fetch(`${apiBase}/v1/global-recalls?source=ALL&limit=30`, { headers: { 'user-agent': 'UltrathinkShopifyApp/1.0', accept: 'application/json' } }).catch(() => null),
+  const stdHeaders = { 'accept-language': 'en-US,en;q=0.9', accept: 'application/json,text/xml,*/*' };
+
+  const [prodResp, llmsResp, recalls] = await Promise.all([
+    fetch(`https://${domain}/products.json?limit=25`, { headers: stdHeaders }).catch(() => null),
+    fetch(`https://${domain}/llms.txt`, { headers: stdHeaders }).catch(() => null),
+    fetchDirectGlobalRecalls(),
   ]);
 
   let products = [];
+  let catalogSource = 'products_json';
   if (prodResp && prodResp.ok) {
     try {
       const pj = await prodResp.json();
       products = Array.isArray(pj?.products) ? pj.products : [];
     } catch {}
+  }
+  if (!products.length) {
+    const smResp = await fetch(`https://${domain}/sitemap_products_1.xml`, { headers: stdHeaders }).catch(() => null);
+    if (smResp && smResp.ok) {
+      products = parseProductsFromSitemap(await smResp.text());
+      if (products.length) catalogSource = 'sitemap_products_xml';
+    }
   }
 
   let hasLlmsTxt = false;
@@ -80,15 +157,6 @@ export async function scanShopifyStore(rawDomain, apiBase) {
     hasLlmsTxt = txt.trim().length > 20 && !/<html/i.test(txt.slice(0, 200));
   }
 
-  let recalls = [];
-  if (recallResp && recallResp.ok) {
-    try {
-      const rj = await recallResp.json();
-      recalls = Array.isArray(rj?.data) ? rj.data : [];
-    } catch {}
-  }
-
-  // Match catalog barcodes (GTIN/EAN) and exact brand+keyword overlaps against live global recalls
   const flaggedSkus = [];
   for (const p of products) {
     const skus = (p.variants || []).map((v) => String(v.sku || '').replace(/\D/g, '')).filter((s) => s.length >= 8);
@@ -118,6 +186,8 @@ export async function scanShopifyStore(rawDomain, apiBase) {
 
   return {
     store_domain: domain,
+    catalog_source: catalogSource,
+    products_http_status: prodResp?.status || 0,
     products_scanned: products.length,
     has_llms_txt: hasLlmsTxt,
     ai_shopping_geo_score: geoScore,
