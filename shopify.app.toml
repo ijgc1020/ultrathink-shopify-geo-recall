@@ -1,4 +1,5 @@
 # Shopify App Store Configuration — Ultrathink GEO llms.txt & Recall Shield
+client_id = "c0e7a4105741812ff095e69ed281f8ab"
 name = "Ultrathink GEO & Recall Shield"
 application_url = "https://ultrathink-shopify-geo-recall.ijgc1020pr.workers.dev/app"
 embedded = true

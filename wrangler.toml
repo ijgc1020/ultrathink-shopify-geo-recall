@@ -4,5 +4,6 @@ compatibility_date = "2026-01-01"
 
 [vars]
 ULTRATHINK_API_BASE = "https://ultrathink-api-gateway.ijgc1020pr.workers.dev"
+SHOPIFY_API_KEY = "c0e7a4105741812ff095e69ed281f8ab"
 PRO_PRICE_USD = "14.00"
 TRIAL_DAYS = "7"
