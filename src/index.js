@@ -19,6 +19,7 @@ import {
 } from './shopify_crypto.js';
 
 const DEFAULT_CLIENT_ID = 'c0e7a4105741812ff095e69ed281f8ab';
+const DEMO_MP4_SOURCE = 'https://raw.githubusercontent.com/ijgc1020/ultrathink-shopify-geo-recall/main/docs/demo_screencast.mp4';
 const SESSION_COOKIE_NAME = 'ut_shopify_sess';
 const STATE_COOKIE_NAME = 'ut_oauth_state';
 const SESSION_TTL_SEC = 3600;
@@ -186,6 +187,25 @@ export default {
         billing_usd: env?.PRO_PRICE_USD || '14.00',
         rev_share_under_1m: '0%',
       });
+    }
+    if (path === '/demo.mp4' && (request.method === 'GET' || request.method === 'HEAD')) {
+      const range = request.headers.get('range');
+      const upstream = await fetch(DEMO_MP4_SOURCE, {
+        method: request.method,
+        headers: range ? { range } : {},
+      });
+      if (!upstream.ok && upstream.status !== 206) return json({ error: 'Demo video unavailable' }, 502);
+      const headers = new Headers({
+        'content-type': 'video/mp4',
+        'accept-ranges': 'bytes',
+        'cache-control': 'public, max-age=86400',
+        'content-disposition': 'inline; filename="ultrathink-shopify-demo.mp4"',
+      });
+      for (const h of ['content-length', 'content-range', 'etag']) {
+        const v = upstream.headers.get(h);
+        if (v) headers.set(h, v);
+      }
+      return new Response(request.method === 'HEAD' ? null : upstream.body, { status: upstream.status, headers });
     }
     if (path === '/' || path === '/app') {
       const shopParam = url.searchParams.get('shop') || 'colourpop.com';
