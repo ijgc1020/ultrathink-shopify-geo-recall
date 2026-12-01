@@ -1,0 +1,19 @@
+# Shopify App Store Configuration — Ultrathink GEO llms.txt & Recall Shield
+name = "Ultrathink GEO & Recall Shield"
+application_url = "https://ultrathink-shopify-geo-recall.ijgc1020pr.workers.dev/app"
+embedded = true
+
+[access_scopes]
+scopes = "read_products,read_themes"
+
+[auth]
+redirect_urls = [
+  "https://ultrathink-shopify-geo-recall.ijgc1020pr.workers.dev/auth/callback"
+]
+
+[webhooks]
+api_version = "2026-01"
+
+  [[webhooks.subscriptions]]
+  compliance_topics = [ "customers/data_request", "customers/redact", "shop/redact" ]
+  uri = "/webhooks/compliance"
