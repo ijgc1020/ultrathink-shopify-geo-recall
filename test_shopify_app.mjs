@@ -45,18 +45,20 @@ assert(html.includes('cdn.shopify.com/shopifycloud/app-bridge.js'));
 assert(html.includes('https://eurocompliancestudio.com/privacy'));
 new Function(html.match(/<script>([\s\S]*?)<\/script>/)[1]);
 
-// 2. Mandatory GDPR Compliance Webhook HMAC verification (401 bad/missing -> 200 valid)
+// 2. Mandatory GDPR Compliance Webhook HMAC verification (both /webhooks/compliance and /app/webhooks/compliance!)
 const payload = JSON.stringify({ shop_id: 123, shop_domain: 'acme.myshopify.com' });
-assert.equal((await call('/webhooks/compliance', { method: 'POST', body: payload })).status, 401);
-assert.equal((await call('/webhooks/compliance', { method: 'POST', headers: { 'x-shopify-hmac-sha256': 'ZmFrZQ==' }, body: payload })).status, 401);
-const goodHmac = crypto.createHmac('sha256', SECRET).update(payload, 'utf8').digest('base64');
-const whOk = await call('/webhooks/compliance', {
-  method: 'POST',
-  headers: { 'x-shopify-hmac-sha256': goodHmac, 'x-shopify-topic': 'customers/redact' },
-  body: payload,
-});
-assert.equal(whOk.status, 200);
-assert.equal((await whOk.json()).pii_stored, false);
+for (const whPath of ['/webhooks/compliance', '/app/webhooks/compliance']) {
+  assert.equal((await call(whPath, { method: 'POST', body: payload })).status, 401);
+  assert.equal((await call(whPath, { method: 'POST', headers: { 'x-shopify-hmac-sha256': 'ZmFrZQ==' }, body: payload })).status, 401);
+  const goodHmac = crypto.createHmac('sha256', SECRET).update(payload, 'utf8').digest('base64');
+  const whOk = await call(whPath, {
+    method: 'POST',
+    headers: { 'x-shopify-hmac-sha256': goodHmac, 'x-shopify-topic': 'customers/redact' },
+    body: payload,
+  });
+  assert.equal(whOk.status, 200);
+  assert.equal((await whOk.json()).pii_stored, false);
+}
 
 // 3. Shopify OAuth /auth state cookie + HMAC verification & shop domain allowlist
 assert.equal((await call('/auth?shop=evil.com')).status, 400);

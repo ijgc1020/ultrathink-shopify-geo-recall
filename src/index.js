@@ -107,6 +107,7 @@ function renderAppHtml(clientId, defaultShop = 'colourpop.com') {
       <button onclick="runScan()">Scan Catalog &amp; Generate /llms.txt</button>
       <button class="sec" onclick="startProTrial()">Upgrade Pro ($14/mo · 7-Day Trial)</button>
     </div>
+    <div id="authStatus" style="margin-top:8px;font-size:12px;color:var(--mut)"></div>
     <div id="out" style="margin-top:14px;color:var(--mut)">Click Scan to audit AI-Shopping GEO readiness and screen SKUs against live EU &amp; US safety recalls.</div>
   </div>
 
@@ -168,11 +169,23 @@ async function startProTrial(){
   if(d.confirmationUrl){ window.top.location.href = d.confirmationUrl; return; }
   alert(d.error || 'Open Ultrathink GEO & Recall Shield inside Shopify Admin to activate your 7-day Pro free trial.');
 }
-window.addEventListener('DOMContentLoaded', async () => {
+async function pingEmbeddedSession(){
+  const badge = document.getElementById('authStatus');
   const headers = await authHeaders();
-  if(headers.Authorization){
-    fetch('/api/session-check', { headers }).catch(() => {});
-  }
+  if(!headers.Authorization) return false;
+  try{
+    const r = await fetch('/api/session-check', { headers });
+    const d = await r.json();
+    if(r.ok && badge){
+      badge.innerHTML = '<span class="good">✓ Shopify App Bridge Connected · Session Token Verified (' + esc(d.shop) + ')</span>';
+      return true;
+    }
+  }catch{}
+  return false;
+}
+window.addEventListener('DOMContentLoaded', async () => {
+  if(await pingEmbeddedSession()){ runScan(); return; }
+  setTimeout(async () => { if(await pingEmbeddedSession()) runScan(); }, 800);
 });
 </script>
 </body></html>`;
@@ -320,7 +333,7 @@ export default {
       }
       return json({ status: 'oauth_hmac_verified', shop, next: `${url.origin}/app?shop=${encodeURIComponent(shop)}` }, 200);
     }
-    if (path === '/webhooks/compliance' || path.startsWith('/webhooks/')) {
+    if (path === '/webhooks/compliance' || path.startsWith('/webhooks/') || path.startsWith('/app/webhooks/')) {
       if (request.method !== 'POST') return json({ error: 'Method Not Allowed' }, 405);
       const raw = await request.text();
       const hmac = request.headers.get('x-shopify-hmac-sha256') || '';

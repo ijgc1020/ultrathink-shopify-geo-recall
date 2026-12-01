@@ -4,6 +4,8 @@ name = "Ultrathink GEO & Recall Shield"
 application_url = "https://app.eurocompliancestudio.com/app"
 embedded = true
 
+[build]
+
 [access_scopes]
 scopes = "read_products,read_themes"
 
