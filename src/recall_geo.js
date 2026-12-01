@@ -262,8 +262,9 @@ export async function scanShopifyStore(rawDomain, options = {}) {
   const stdHeaders = { 'accept-language': 'en-US,en;q=0.9', accept: 'application/json,text/xml,*/*' };
   const apiVersion = options.apiVersion || DEFAULT_API_VERSION;
 
-  const [llmsResp, recalls] = await Promise.all([
+  const [llmsResp, ucpResp, recalls] = await Promise.all([
     fetch(`https://${domain}/llms.txt`, { headers: stdHeaders }).catch(() => null),
+    fetch(`https://${domain}/.well-known/ucp`, { headers: { accept: 'application/json' } }).catch(() => null),
     fetchDirectGlobalRecalls(),
   ]);
 
@@ -300,9 +301,17 @@ export async function scanShopifyStore(rawDomain, options = {}) {
     hasLlmsTxt = txt.trim().length > 20 && !/<html/i.test(txt.slice(0, 200));
   }
 
+  let hasUcpManifest = false;
+  if (ucpResp && ucpResp.ok) {
+    try {
+      const uj = await ucpResp.json();
+      hasUcpManifest = Boolean(uj && typeof uj === 'object' && uj.ucp && typeof uj.ucp === 'object');
+    } catch {}
+  }
+
   const flaggedSkus = matchCatalogRecalls(products, recalls);
   const llmsDraft = generateStoreLlmsTxt(domain, products);
-  const geoScore = Math.min(100, 35 + (hasLlmsTxt ? 35 : 0) + (products.length > 0 ? 20 : 0) + (flaggedSkus.length === 0 ? 10 : 0));
+  const geoScore = Math.min(100, 30 + (hasLlmsTxt ? 30 : 0) + (hasUcpManifest ? 15 : 0) + (products.length > 0 ? 15 : 0) + (flaggedSkus.length === 0 ? 10 : 0));
 
   return {
     store_domain: domain,
@@ -311,6 +320,7 @@ export async function scanShopifyStore(rawDomain, options = {}) {
     products_http_status: prodStatus,
     products_scanned: products.length,
     has_llms_txt: hasLlmsTxt,
+    has_ucp_manifest: hasUcpManifest,
     ai_shopping_geo_score: geoScore,
     global_recalls_checked: recalls.length,
     recall_alerts_count: flaggedSkus.length,
