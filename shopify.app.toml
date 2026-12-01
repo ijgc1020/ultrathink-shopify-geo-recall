@@ -1,7 +1,7 @@
 # Shopify App Store Configuration — Ultrathink GEO llms.txt & Recall Shield
 client_id = "c0e7a4105741812ff095e69ed281f8ab"
 name = "Ultrathink GEO & Recall Shield"
-application_url = "https://shopify.eurocompliancestudio.com/app"
+application_url = "https://app.eurocompliancestudio.com/app"
 embedded = true
 
 [access_scopes]
@@ -9,7 +9,7 @@ scopes = "read_products,read_themes"
 
 [auth]
 redirect_urls = [
-  "https://shopify.eurocompliancestudio.com/auth/callback"
+  "https://app.eurocompliancestudio.com/auth/callback"
 ]
 
 [webhooks]

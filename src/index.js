@@ -97,7 +97,7 @@ function renderAppHtml(clientId, defaultShop = 'colourpop.com') {
 </head>
 <body>
 <div class="wrap">
-  <div class="brand">ULTRATHINK LABS · SHOPIFY PARTNER APP · SHOPIFY.EUROCOMPLIANCESTUDIO.COM</div>
+  <div class="brand">ULTRATHINK LABS · SHOPIFY PARTNER APP · APP.EUROCOMPLIANCESTUDIO.COM</div>
   <h1>GEO <code>/llms.txt</code> &amp; EU GPSR / US CPSC Recall Shield</h1>
   <p class="sub">Boost ChatGPT &amp; Perplexity shopping visibility and screen your catalog barcodes against live FR RappelConso GTIN &amp; US CPSC recalls. Free up to 25 SKUs · Pro $14/mo (7-day free trial).</p>
 
@@ -168,6 +168,12 @@ async function startProTrial(){
   if(d.confirmationUrl){ window.top.location.href = d.confirmationUrl; return; }
   alert(d.error || 'Open Ultrathink GEO & Recall Shield inside Shopify Admin to activate your 7-day Pro free trial.');
 }
+window.addEventListener('DOMContentLoaded', async () => {
+  const headers = await authHeaders();
+  if(headers.Authorization){
+    fetch('/api/session-check', { headers }).catch(() => {});
+  }
+});
 </script>
 </body></html>`;
 }
@@ -183,7 +189,7 @@ export default {
       return json({
         status: 'ok',
         app: 'ultrathink-shopify-geo-recall',
-        domain: 'shopify.eurocompliancestudio.com',
+        domain: 'app.eurocompliancestudio.com',
         billing_usd: env?.PRO_PRICE_USD || '14.00',
         rev_share_under_1m: '0%',
       });
@@ -208,7 +214,22 @@ export default {
       return new Response(request.method === 'HEAD' ? null : upstream.body, { status: upstream.status, headers });
     }
     if (path === '/' || path === '/app') {
-      const shopParam = url.searchParams.get('shop') || 'colourpop.com';
+      const shopParam = url.searchParams.get('shop') || '';
+      const hasEmbedded = url.searchParams.get('embedded') === '1' || url.searchParams.has('id_token');
+      const hasSessionCookie = Boolean(readCookie(request.headers.get('cookie') || '', SESSION_COOKIE_NAME));
+      // Shopify Automated Check: top-level install with valid shop + hmac (non-embedded, no session) immediately starts OAuth
+      if (isValidShopDomain(shopParam) && url.searchParams.has('hmac') && !hasEmbedded && !hasSessionCookie) {
+        const state = randomHex(16);
+        const redirectUri = encodeURIComponent(`${url.origin}/auth/callback`);
+        const target = `https://${shopParam}/admin/oauth/authorize?client_id=${encodeURIComponent(clientId)}&scope=read_products,read_themes&redirect_uri=${redirectUri}&state=${state}`;
+        return new Response(null, {
+          status: 302,
+          headers: {
+            location: target,
+            'set-cookie': `${STATE_COOKIE_NAME}=${state}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600`,
+          },
+        });
+      }
       const safeDefault = /^[a-z0-9.-]+$/i.test(shopParam) ? shopParam : 'colourpop.com';
       return new Response(renderAppHtml(clientId, safeDefault), {
         headers: {
@@ -216,6 +237,13 @@ export default {
           'content-security-policy': buildEmbeddedCsp(shopParam),
         },
       });
+    }
+    if (path === '/api/session-check' && request.method === 'GET') {
+      const auth = request.headers.get('authorization') || '';
+      if (!auth.toLowerCase().startsWith('bearer ')) return json({ error: 'Missing Bearer session token' }, 401);
+      const verified = await verifySessionTokenJwt(auth.slice(7).trim(), clientId, env?.SHOPIFY_API_SECRET || '');
+      if (!verified) return json({ error: 'Invalid session token' }, 401);
+      return json({ ok: true, shop: verified.shop, auth: 'app_bridge_jwt' }, 200);
     }
     if (path === '/api/scan' && request.method === 'GET') {
       try {

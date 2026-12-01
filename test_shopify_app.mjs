@@ -5,7 +5,7 @@ import worker from './src/index.js';
 import { matchCatalogRecalls } from './src/recall_geo.js';
 import { openTokenCookie, sealTokenCookie, verifySessionTokenJwt } from './src/shopify_crypto.js';
 
-const BASE = 'https://shopify.eurocompliancestudio.com';
+const BASE = 'https://app.eurocompliancestudio.com';
 const SECRET = 'test_shopify_secret_key_2026';
 const API_KEY = 'c0e7a4105741812ff095e69ed281f8ab';
 const ENV = {
@@ -32,8 +32,12 @@ function signTestJwt(payload, secret = SECRET) {
 // 1. Health, Embedded CSP frame-ancestors, App Bridge meta, and JS syntax check
 const h = await (await call('/health')).json();
 assert.equal(h.status, 'ok');
-assert.equal(h.domain, 'shopify.eurocompliancestudio.com');
-const appResp = await call('/app?shop=acme.myshopify.com');
+assert.equal(h.domain, 'app.eurocompliancestudio.com');
+// Top-level Shopify install with hmac + shop (not embedded, no session) immediately redirects to OAuth!
+const autoAuth = await call('/app?shop=acme.myshopify.com&hmac=abcd1234&timestamp=1700000000');
+assert.equal(autoAuth.status, 302);
+assert((autoAuth.headers.get('location') || '').startsWith('https://acme.myshopify.com/admin/oauth/authorize?'));
+const appResp = await call('/app?shop=acme.myshopify.com&embedded=1');
 assert.equal(appResp.headers.get('content-security-policy'), 'frame-ancestors https://acme.myshopify.com https://admin.shopify.com;');
 const html = await appResp.text();
 assert(html.includes(`name="shopify-api-key" content="${API_KEY}"`));
@@ -72,6 +76,10 @@ assert.equal(parsedJwt?.shop, 'acme.myshopify.com');
 assert.equal(await verifySessionTokenJwt(validJwt + 'x', API_KEY, SECRET, now), null);
 assert.equal(await verifySessionTokenJwt(signTestJwt({ aud: 'other', dest: 'https://acme.myshopify.com', exp: now + 300 }), API_KEY, SECRET, now), null);
 assert.equal(await verifySessionTokenJwt(signTestJwt({ aud: API_KEY, dest: 'https://acme.myshopify.com', exp: now - 60 }), API_KEY, SECRET, now), null);
+assert.equal((await call('/api/session-check')).status, 401);
+const scOk = await call('/api/session-check', { headers: { authorization: `Bearer ${validJwt}` } });
+assert.equal(scOk.status, 200);
+assert.equal((await scOk.json()).shop, 'acme.myshopify.com');
 
 // 5. AES-GCM Sealed Token Cookie round-trip & tamper detection
 const sealed = await sealTokenCookie({ shop: 'acme.myshopify.com', accessToken: 'shpat_demo_123', exp: now + 600 }, SECRET);
