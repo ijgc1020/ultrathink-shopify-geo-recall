@@ -84,29 +84,36 @@ export async function verifyOAuthHmac(searchParams, secret) {
   return timingSafeEqualBytes(expected, supplied);
 }
 
-/** Verify Shopify App Bridge Session Token JWT (HS256 signed with SHOPIFY_API_SECRET). */
-export async function verifySessionTokenJwt(jwt, apiKey, secret, nowSec = Math.floor(Date.now() / 1000)) {
-  if (!jwt || !apiKey || !secret) return null;
+export async function verifySessionTokenJwtDetailed(jwt, apiKey, rawSecret, nowSec = Math.floor(Date.now() / 1000)) {
+  const secret = String(rawSecret || '').trim();
+  if (!secret) return { ok: false, reason: 'missing_secret' };
+  if (!jwt || !apiKey) return { ok: false, reason: 'missing_token' };
   const parts = String(jwt).trim().split('.');
-  if (parts.length !== 3) return null;
+  if (parts.length !== 3) return { ok: false, reason: 'malformed_jwt' };
   const [hdrB64, payB64, sigB64] = parts;
   const sigBytes = base64UrlToBytes(sigB64);
-  if (!sigBytes) return null;
+  if (!sigBytes) return { ok: false, reason: 'bad_sig_encoding' };
   const expected = await computeHmacSha256(secret, `${hdrB64}.${payB64}`);
-  if (!timingSafeEqualBytes(expected, sigBytes)) return null;
+  if (!timingSafeEqualBytes(expected, sigBytes)) return { ok: false, reason: 'invalid_signature' };
   try {
     const hdr = JSON.parse(new TextDecoder().decode(base64UrlToBytes(hdrB64)));
-    if (hdr?.alg !== 'HS256') return null;
+    if (hdr?.alg !== 'HS256') return { ok: false, reason: 'unsupported_alg' };
     const payload = JSON.parse(new TextDecoder().decode(base64UrlToBytes(payB64)));
-    if (payload?.aud !== apiKey) return null;
-    if (typeof payload.exp !== 'number' || payload.exp <= nowSec - CLOCK_SKEW_SEC) return null;
-    if (typeof payload.nbf === 'number' && payload.nbf > nowSec + CLOCK_SKEW_SEC) return null;
+    if (payload?.aud !== apiKey) return { ok: false, reason: 'aud_mismatch' };
+    if (typeof payload.exp !== 'number' || payload.exp <= nowSec - CLOCK_SKEW_SEC) return { ok: false, reason: 'expired' };
+    if (typeof payload.nbf === 'number' && payload.nbf > nowSec + CLOCK_SKEW_SEC) return { ok: false, reason: 'not_yet_valid' };
     const destUrl = new URL(String(payload.dest || ''));
-    if (destUrl.protocol !== 'https:' || !isValidShopDomain(destUrl.hostname)) return null;
-    return { shop: destUrl.hostname.toLowerCase(), sub: String(payload.sub || ''), iss: String(payload.iss || ''), dest: destUrl.origin };
+    if (destUrl.protocol !== 'https:' || !isValidShopDomain(destUrl.hostname)) return { ok: false, reason: 'invalid_dest' };
+    return { ok: true, shop: destUrl.hostname.toLowerCase(), sub: String(payload.sub || ''), iss: String(payload.iss || ''), dest: destUrl.origin };
   } catch {
-    return null;
+    return { ok: false, reason: 'payload_parse_error' };
   }
+}
+
+/** Verify Shopify App Bridge Session Token JWT (HS256 signed with SHOPIFY_API_SECRET). */
+export async function verifySessionTokenJwt(jwt, apiKey, secret, nowSec = Math.floor(Date.now() / 1000)) {
+  const res = await verifySessionTokenJwtDetailed(jwt, apiKey, secret, nowSec);
+  return res.ok ? { shop: res.shop, sub: res.sub, iss: res.iss, dest: res.dest } : null;
 }
 
 /** Seal short-lived shop access token payload into an authenticated AES-GCM cookie value. */

@@ -15,6 +15,7 @@ import {
   sealTokenCookie,
   verifyOAuthHmac,
   verifySessionTokenJwt,
+  verifySessionTokenJwtDetailed,
   verifyWebhookHmac,
 } from './shopify_crypto.js';
 
@@ -38,8 +39,8 @@ function buildEmbeddedCsp(shopParam) {
 }
 
 async function resolveAdminSession(request, env) {
-  const apiKey = env?.SHOPIFY_API_KEY || DEFAULT_CLIENT_ID;
-  const secret = env?.SHOPIFY_API_SECRET || '';
+  const apiKey = (env?.SHOPIFY_API_KEY || DEFAULT_CLIENT_ID).trim();
+  const secret = String(env?.SHOPIFY_API_SECRET || '').trim();
   if (!secret) return null;
 
   const auth = request.headers.get('authorization') || '';
@@ -203,6 +204,7 @@ export default {
         status: 'ok',
         app: 'ultrathink-shopify-geo-recall',
         domain: 'app.eurocompliancestudio.com',
+        secret_configured: Boolean(String(env?.SHOPIFY_API_SECRET || '').trim()),
         billing_usd: env?.PRO_PRICE_USD || '14.00',
         rev_share_under_1m: '0%',
       });
@@ -226,7 +228,7 @@ export default {
       }
       return new Response(request.method === 'HEAD' ? null : upstream.body, { status: upstream.status, headers });
     }
-    if (path === '/' || path === '/app') {
+    if (path === '/' || path === '/app' || (path.startsWith('/app/') && !path.startsWith('/app/webhooks/'))) {
       const shopParam = url.searchParams.get('shop') || '';
       const hasEmbedded = url.searchParams.get('embedded') === '1' || url.searchParams.has('id_token');
       const hasSessionCookie = Boolean(readCookie(request.headers.get('cookie') || '', SESSION_COOKIE_NAME));
@@ -253,10 +255,10 @@ export default {
     }
     if (path === '/api/session-check' && request.method === 'GET') {
       const auth = request.headers.get('authorization') || '';
-      if (!auth.toLowerCase().startsWith('bearer ')) return json({ error: 'Missing Bearer session token' }, 401);
-      const verified = await verifySessionTokenJwt(auth.slice(7).trim(), clientId, env?.SHOPIFY_API_SECRET || '');
-      if (!verified) return json({ error: 'Invalid session token' }, 401);
-      return json({ ok: true, shop: verified.shop, auth: 'app_bridge_jwt' }, 200);
+      if (!auth.toLowerCase().startsWith('bearer ')) return json({ error: 'Missing Bearer session token', reason: 'missing_bearer' }, 401);
+      const res = await verifySessionTokenJwtDetailed(auth.slice(7).trim(), clientId, env?.SHOPIFY_API_SECRET || '');
+      if (!res.ok) return json({ error: 'Invalid session token', reason: res.reason }, 401);
+      return json({ ok: true, shop: res.shop, auth: 'app_bridge_jwt' }, 200);
     }
     if (path === '/api/scan' && request.method === 'GET') {
       try {
@@ -307,7 +309,7 @@ export default {
     if (path === '/auth/callback' && request.method === 'GET') {
       const shop = url.searchParams.get('shop') || '';
       if (!isValidShopDomain(shop)) return json({ error: 'Invalid shop domain' }, 400);
-      const secret = env?.SHOPIFY_API_SECRET || '';
+      const secret = String(env?.SHOPIFY_API_SECRET || '').trim();
       const ok = await verifyOAuthHmac(url.searchParams, secret);
       if (!ok) return json({ error: 'Invalid Shopify OAuth HMAC signature' }, 401);
       const reqState = url.searchParams.get('state') || '';
@@ -337,7 +339,7 @@ export default {
       if (request.method !== 'POST') return json({ error: 'Method Not Allowed' }, 405);
       const raw = await request.text();
       const hmac = request.headers.get('x-shopify-hmac-sha256') || '';
-      const valid = await verifyWebhookHmac(raw, hmac, env?.SHOPIFY_API_SECRET || '');
+      const valid = await verifyWebhookHmac(raw, hmac, String(env?.SHOPIFY_API_SECRET || '').trim());
       if (!valid) return json({ error: 'Invalid webhook HMAC signature' }, 401);
       return json({ ok: true, topic: request.headers.get('x-shopify-topic') || 'compliance', pii_stored: false }, 200);
     }
