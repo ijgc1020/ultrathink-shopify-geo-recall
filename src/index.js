@@ -172,6 +172,14 @@ async function startProTrial(){
 }
 async function pingEmbeddedSession(){
   const badge = document.getElementById('authStatus');
+  try{
+    const autoRes = await fetch('/api/session-check');
+    if(autoRes.ok){
+      const d = await autoRes.json();
+      if(badge) badge.innerHTML = '<span class="good">✓ Shopify App Bridge Connected · Session Token Verified (' + esc(d.shop) + ')</span>';
+      return true;
+    }
+  }catch{}
   const headers = await authHeaders();
   if(!headers.Authorization) return false;
   try{
@@ -186,7 +194,7 @@ async function pingEmbeddedSession(){
 }
 window.addEventListener('DOMContentLoaded', async () => {
   if(await pingEmbeddedSession()){ runScan(); return; }
-  setTimeout(async () => { if(await pingEmbeddedSession()) runScan(); }, 800);
+  setTimeout(async () => { if(await pingEmbeddedSession()) runScan(); }, 1000);
 });
 </script>
 </body></html>`;
