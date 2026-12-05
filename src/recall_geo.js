@@ -38,7 +38,77 @@ export function sanitizeStoreDomain(raw) {
   return dom;
 }
 
-/** Build Shopify Admin GraphQL mutation for $14/mo Pro Subscription (0% Shopify rev share under $1M lifetime). */
+export const DEFAULT_APP_HANDLE = 'ultrathink-geo-recall-shield';
+
+/** Build the official Shopify App Pricing (Managed Pricing) hosted plan selection URL for a merchant store. */
+export function buildManagedPricingUrl(shop, appHandle = DEFAULT_APP_HANDLE) {
+  const safeHandle = String(appHandle || DEFAULT_APP_HANDLE).trim().replace(/[^a-z0-9-]/gi, '') || DEFAULT_APP_HANDLE;
+  const cleanShop = String(shop || '').trim().toLowerCase();
+  if (/^[a-z0-9][a-z0-9-]*\.myshopify\.com$/.test(cleanShop)) {
+    const storeHandle = cleanShop.replace(/\.myshopify\.com$/, '');
+    return `https://admin.shopify.com/store/${storeHandle}/charges/${safeHandle}/pricing_plans`;
+  }
+  return `https://admin.shopify.com/charges/${safeHandle}/pricing_plans`;
+}
+
+/** Query active Managed Pricing / Billing API subscriptions via Shopify Admin GraphQL. */
+export async function fetchActiveAppSubscriptions(shop, accessToken, apiVersion = DEFAULT_API_VERSION) {
+  const query = `query ActiveAppSubscriptions {
+    currentAppInstallation {
+      activeSubscriptions {
+        id
+        name
+        status
+        test
+        trialDays
+        currentPeriodEnd
+        createdAt
+        lineItems {
+          plan {
+            pricingDetails {
+              ... on AppRecurringPricing {
+                price { amount currencyCode }
+                interval
+              }
+            }
+          }
+        }
+      }
+    }
+  }`;
+  const resp = await fetch(`https://${shop}/admin/api/${apiVersion}/graphql.json`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-shopify-access-token': accessToken },
+    body: JSON.stringify({ query }),
+  });
+  if (!resp.ok) throw new Error(`Shopify subscription query failed (${resp.status})`);
+  const json = await resp.json();
+  const subs = (json?.data?.currentAppInstallation?.activeSubscriptions || []).map((s) => {
+    const pd = s?.lineItems?.[0]?.plan?.pricingDetails || {};
+    const amount = Number(pd?.price?.amount || 0);
+    return {
+      id: s.id || '',
+      name: s.name || 'Subscription',
+      status: s.status || 'ACTIVE',
+      test: Boolean(s.test),
+      trialDays: Number(s.trialDays || 0),
+      currentPeriodEnd: s.currentPeriodEnd || null,
+      createdAt: s.createdAt || null,
+      priceAmount: Number.isFinite(amount) ? amount : 0,
+      currencyCode: pd?.price?.currencyCode || 'USD',
+      interval: pd?.interval || 'EVERY_30_DAYS',
+    };
+  });
+  const activePro = subs.find((s) => String(s.status).toUpperCase() === 'ACTIVE' && (s.priceAmount > 0 || /pro/i.test(s.name))) || null;
+  return {
+    active_subscriptions: subs,
+    active_subscription: activePro || subs[0] || null,
+    is_pro: Boolean(activePro),
+    current_plan: activePro ? `${activePro.name} ($${activePro.priceAmount.toFixed(2)}/mo)` : 'Free Starter ($0/mo)',
+  };
+}
+
+/** Build Shopify Admin GraphQL mutation preview for $14/mo Pro Subscription (0% Shopify rev share under $1M lifetime). */
 export function buildBillingMutation(returnUrl, priceUsd = '14.00', trialDays = 7) {
   return {
     query: `mutation CreateSub($name: String!, $returnUrl: URL!, $price: Decimal!, $trialDays: Int!) {

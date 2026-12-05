@@ -99,6 +99,16 @@ assert(gtMatches[0].match_reason.includes('GTIN Match'));
 const bill = await (await call('/api/billing-preview')).json();
 assert(bill.query.includes('appSubscriptionCreate') && bill.variables.price === 14);
 assert.equal((await call('/api/billing/subscribe', { method: 'POST' })).status, 401);
+const subManaged = await call('/api/billing/subscribe', { method: 'POST', headers: { authorization: `Bearer ${validJwt}` } });
+assert.equal(subManaged.status, 200);
+const subJson = await subManaged.json();
+assert.equal(subJson.billing_mode, 'shopify_managed_pricing');
+assert.equal(subJson.confirmationUrl, 'https://admin.shopify.com/store/acme/charges/ultrathink-geo-recall-shield/pricing_plans');
+const billStatus = await (await call('/api/billing/status?shop=acme.myshopify.com')).json();
+assert.equal(billStatus.managed_pricing_url, 'https://admin.shopify.com/store/acme/charges/ultrathink-geo-recall-shield/pricing_plans');
+assert(html.includes('https://admin.shopify.com/store/acme/charges/ultrathink-geo-recall-shield/pricing_plans'));
+assert(html.includes('Switch / Downgrade to Free'));
+assert(!html.includes('alert('));
 assert.equal((await call('/api/scan?shop=169.254.169.254')).status, 400);
 
 // 7. Live Storefront Scan (colourpop.com + live FR RappelConso & US CPSC recalls)
@@ -107,4 +117,4 @@ assert(scan.products_scanned >= 5, `Expected live Shopify products, got ${scan.p
 assert(scan.global_recalls_checked >= 5, `Expected live recall checks, got ${scan.global_recalls_checked}`);
 assert(scan.generated_llms_txt.includes('# colourpop.com'));
 
-console.log(`PASS Shopify GEO & Recall Shield v1.2: CSP+AppBridge=PASS, JWT+AESGCM=PASS, GDPR=200/401, GTINMatch=PASS, BillingAuth=401, LiveScan=${scan.products_scanned} SKUs, Recalls=${scan.global_recalls_checked}`);
+console.log(`PASS Shopify GEO & Recall Shield v1.3: CSP+AppBridge=PASS, ManagedPricing=PASS, JWT+AESGCM=PASS, GDPR=200/401, GTINMatch=PASS, BillingAuth=401, LiveScan=${scan.products_scanned} SKUs, Recalls=${scan.global_recalls_checked}`);
