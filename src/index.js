@@ -15,6 +15,8 @@ import {
   randomHex,
   readCookie,
   sealTokenCookie,
+  sha256Hex,
+  timingSafeEqualStrings,
   verifyOAuthHmac,
   verifySessionTokenJwt,
   verifySessionTokenJwtDetailed,
@@ -27,12 +29,35 @@ const PROOF_RAW_BASE = 'https://raw.githubusercontent.com/ijgc1020/ultrathink-sh
 const SESSION_COOKIE_NAME = 'ut_shopify_sess';
 const STATE_COOKIE_NAME = 'ut_oauth_state';
 const SESSION_TTL_SEC = 3600;
+const TOKEN_EXCHANGE_TTL_MS = 50_000;
+const MAX_TOKEN_CACHE = 64;
+const MAX_WEBHOOK_BYTES = 262_144;
+const CLEAR_STATE_COOKIE = `${STATE_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`;
+const CLEAR_SESSION_COOKIE = `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=None; Max-Age=0`;
+const BASE_SEC_HEADERS = {
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'strict-origin-when-cross-origin',
+};
+
+const tokenExchangeCache = new Map();
 
 function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { 'content-type': 'application/json; charset=utf-8', 'access-control-allow-origin': '*', ...extraHeaders },
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'access-control-allow-origin': '*',
+      'cache-control': 'no-store',
+      ...BASE_SEC_HEADERS,
+      ...extraHeaders,
+    },
   });
+}
+
+function normalizeShopParam(raw) {
+  const s = String(raw || '');
+  if (/[\r\n]/.test(s)) return '';
+  return s.trim().toLowerCase();
 }
 
 function buildEmbeddedCsp(shopParam) {
@@ -41,8 +66,100 @@ function buildEmbeddedCsp(shopParam) {
   return `frame-ancestors ${ancestors};`;
 }
 
+function startOAuthRedirect(origin, shop, clientId) {
+  const state = randomHex(16);
+  const redirectUri = encodeURIComponent(`${origin}/auth/callback`);
+  const target = `https://${shop}/admin/oauth/authorize?client_id=${encodeURIComponent(clientId)}&scope=read_products,read_themes&redirect_uri=${redirectUri}&state=${state}`;
+  return new Response(null, {
+    status: 302,
+    headers: {
+      location: target,
+      'cache-control': 'no-store',
+      ...BASE_SEC_HEADERS,
+      'set-cookie': `${STATE_COOKIE_NAME}=${state}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600`,
+    },
+  });
+}
+
+function etagMatches(ifNoneMatch, etag) {
+  if (!ifNoneMatch || !etag) return false;
+  if (ifNoneMatch.trim() === '*') return true;
+  const clean = (s) => s.trim().replace(/^W\//, '');
+  const target = clean(etag);
+  return ifNoneMatch.split(',').some((tag) => clean(tag) === target);
+}
+
+async function proxyStaticAsset(request, ctx, cfg) {
+  const range = request.headers.get('range');
+  const inm = request.headers.get('if-none-match');
+  const edgeCache = !range && typeof caches !== 'undefined' && caches?.default ? caches.default : null;
+  const cacheKey = edgeCache ? new Request(cfg.cacheUrl, { method: 'GET' }) : null;
+
+  if (edgeCache && cacheKey) {
+    try {
+      const hit = await edgeCache.match(cacheKey);
+      if (hit) {
+        const is304 = etagMatches(inm, hit.headers.get('etag'));
+        if (is304 || request.method === 'HEAD') {
+          hit.body?.cancel?.().catch?.(() => {});
+          return new Response(null, { status: is304 ? 304 : 200, headers: hit.headers });
+        }
+        return hit;
+      }
+    } catch {}
+  }
+
+  const upstream = await fetch(cfg.sourceUrl, { method: request.method, headers: range ? { range } : {} });
+  if (!upstream.ok && upstream.status !== 206) {
+    upstream.body?.cancel?.().catch?.(() => {});
+    return json({ error: cfg.errorMessage }, cfg.fallbackStatus);
+  }
+
+  const headers = new Headers({ 'content-type': cfg.contentType, 'cache-control': cfg.cacheControl, 'x-content-type-options': 'nosniff' });
+  if (cfg.acceptRanges) headers.set('accept-ranges', 'bytes');
+  if (cfg.contentDisposition) headers.set('content-disposition', cfg.contentDisposition);
+  for (const h of ['content-length', 'content-range', 'etag']) {
+    const v = upstream.headers.get(h);
+    if (v) headers.set(h, v);
+  }
+
+  const matched304 = !range && upstream.status === 200 && etagMatches(inm, headers.get('etag'));
+  const fullResp = new Response(request.method === 'HEAD' ? null : upstream.body, { status: upstream.status, headers });
+  if (edgeCache && cacheKey && request.method === 'GET' && !range && upstream.status === 200) {
+    const putPromise = Promise.resolve().then(() => edgeCache.put(cacheKey, matched304 ? fullResp : fullResp.clone())).catch(() => {});
+    if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(putPromise);
+    else await putPromise;
+  } else if (matched304) {
+    fullResp.body?.cancel?.().catch?.(() => {});
+  }
+  return matched304 ? new Response(null, { status: 304, headers }) : fullResp;
+}
+
+async function exchangeTokenCached(shop, jwt, apiKey, secret) {
+  const now = Date.now();
+  const cacheKey = await sha256Hex(jwt);
+  const existing = tokenExchangeCache.get(cacheKey);
+  if (existing && existing.expMs > now) return existing.promise;
+
+  if (tokenExchangeCache.size >= MAX_TOKEN_CACHE) {
+    for (const [k, v] of tokenExchangeCache) {
+      if (v.expMs <= now) tokenExchangeCache.delete(k);
+    }
+    if (tokenExchangeCache.size >= MAX_TOKEN_CACHE) {
+      tokenExchangeCache.delete(tokenExchangeCache.keys().next().value);
+    }
+  }
+
+  const promise = exchangeShopifySessionToken(shop, jwt, apiKey, secret);
+  tokenExchangeCache.set(cacheKey, { expMs: now + TOKEN_EXCHANGE_TTL_MS, promise });
+  promise.catch(() => {
+    if (tokenExchangeCache.get(cacheKey)?.promise === promise) tokenExchangeCache.delete(cacheKey);
+  });
+  return promise;
+}
+
 async function resolveAdminSession(request, env) {
-  const apiKey = (env?.SHOPIFY_API_KEY || DEFAULT_CLIENT_ID).trim();
+  const apiKey = String(env?.SHOPIFY_API_KEY || DEFAULT_CLIENT_ID).trim();
   const secret = String(env?.SHOPIFY_API_SECRET || '').trim();
   if (!secret) return null;
 
@@ -52,7 +169,7 @@ async function resolveAdminSession(request, env) {
     const verified = await verifySessionTokenJwt(jwt, apiKey, secret);
     if (!verified) return { error: 'Invalid Shopify App Bridge session token' };
     try {
-      const accessToken = await exchangeShopifySessionToken(verified.shop, jwt, apiKey, secret);
+      const accessToken = await exchangeTokenCached(verified.shop, jwt, apiKey, secret);
       return { shop: verified.shop, accessToken, authMode: 'app_bridge_token_exchange' };
     } catch (err) {
       return { error: err.message };
@@ -69,14 +186,21 @@ async function resolveAdminSession(request, env) {
   return null;
 }
 
-function renderAppHtml(clientId, defaultShop = 'colourpop.com', managedPricingUrl = buildManagedPricingUrl(defaultShop)) {
-  const safePricingHref = String(managedPricingUrl || buildManagedPricingUrl(defaultShop)).replace(/"/g, '&quot;');
+function safeInlineJson(value) {
+  return JSON.stringify(value).replace(/</g, '\\u003c');
+}
+
+function renderAppHtml(clientId, defaultShop = 'colourpop.com', managedPricingUrl = buildManagedPricingUrl(defaultShop), appHandle = DEFAULT_APP_HANDLE) {
+  const safeAppHandle = String(appHandle || DEFAULT_APP_HANDLE).trim().replace(/[^a-z0-9-]/gi, '') || DEFAULT_APP_HANDLE;
+  const safeClientId = String(clientId || '').replace(/"/g, '&quot;');
+  const pricingUrl = String(managedPricingUrl || buildManagedPricingUrl(defaultShop, safeAppHandle));
+  const safePricingHref = pricingUrl.replace(/"/g, '&quot;');
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <meta name="shopify-api-key" content="${clientId}" />
+  <meta name="shopify-api-key" content="${safeClientId}" />
   <script src="https://cdn.shopify.com/shopifycloud/app-bridge.js"></script>
   <title>Ultrathink GEO &amp; Recall Shield — Shopify AI Shopping &amp; EU GPSR App</title>
   <style>
@@ -157,41 +281,42 @@ function renderAppHtml(clientId, defaultShop = 'colourpop.com', managedPricingUr
   </div>
 </div>
 <script>
+const $ = (id) => document.getElementById(id);
+const APP_HANDLE = ${safeInlineJson(safeAppHandle)};
 let lastLlms = '';
-let managedPricingUrl = ${JSON.stringify(managedPricingUrl)};
-function esc(v){return String(v??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+let authenticatedShop = '';
+let managedPricingUrl = ${safeInlineJson(pricingUrl)};
+function esc(v){return String(v??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
 function derivePricingUrl(shop){
   const s = String(shop||'').trim().toLowerCase();
-  if(/^[a-z0-9][a-z0-9-]*\\.myshopify\\.com$/.test(s)){
-    return 'https://admin.shopify.com/store/' + s.replace(/\\.myshopify\\.com$/,'') + '/charges/${DEFAULT_APP_HANDLE}/pricing_plans';
+  if(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.myshopify\\.com$/.test(s)){
+    return 'https://admin.shopify.com/store/' + s.slice(0, -14) + '/charges/' + APP_HANDLE + '/pricing_plans';
   }
-  return managedPricingUrl || 'https://admin.shopify.com/charges/${DEFAULT_APP_HANDLE}/pricing_plans';
+  return managedPricingUrl || ('https://admin.shopify.com/charges/' + APP_HANDLE + '/pricing_plans');
 }
 function syncPricingLinks(url){
-  if(!url) return;
+  if(typeof url !== 'string' || !/^https:\\/\\/admin\\.shopify\\.com\\//.test(url)) return;
   managedPricingUrl = url;
   for(const id of ['upgradeTopBtn','managePlansLink','btnChooseFree','btnChoosePro']){
-    const el = document.getElementById(id);
+    const el = $(id);
     if(el) el.setAttribute('href', url);
   }
 }
+function applySessionShop(shop){
+  if(!shop) return;
+  authenticatedShop = shop;
+  const inp = $('shop');
+  if(inp && !inp.value.endsWith('.myshopify.com')) inp.value = shop;
+  syncPricingLinks(derivePricingUrl(shop));
+}
 function openManagedPricing(ev){
   if(ev && typeof ev.preventDefault === 'function') ev.preventDefault();
-  const shopVal = (document.getElementById('shop')||{}).value || '';
-  const target = derivePricingUrl(shopVal);
+  const target = derivePricingUrl(authenticatedShop || ($('shop')||{}).value || '');
   syncPricingLinks(target);
-  const msg = document.getElementById('billingMsg');
+  const msg = $('billingMsg');
   if(msg) msg.innerHTML = 'Opening Shopify Managed Pricing plan picker... <a href="' + esc(target) + '" target="_top" style="color:#38bdf8;text-decoration:underline">Continue to Shopify Plans &rarr;</a>';
-  try{
-    const win = window.open(target, '_top');
-    if(win) return;
-  }catch{}
-  try{
-    if(window.top) window.top.location.href = target;
-    else window.location.href = target;
-  }catch{
-    window.open(target, '_blank', 'noopener');
-  }
+  try{ if(window.open(target, '_top')) return; }catch{}
+  try{ (window.top || window).location.href = target; }catch{ window.open(target, '_blank', 'noopener'); }
 }
 async function authHeaders(){
   try{
@@ -204,55 +329,41 @@ async function authHeaders(){
 }
 async function refreshBillingStatus(){
   const headers = await authHeaders();
-  const shopVal = (document.getElementById('shop')||{}).value || '';
+  const url = '/api/billing/status?shop=' + encodeURIComponent(authenticatedShop || ($('shop')||{}).value || '');
   try{
-    let r = await fetch('/api/billing/status?shop=' + encodeURIComponent(shopVal));
-    if(!r.ok && headers.Authorization) r = await fetch('/api/billing/status?shop=' + encodeURIComponent(shopVal), { headers });
-    if(!r.ok) return;
-    const d = await r.json();
-    if(d.managed_pricing_url) syncPricingLinks(d.managed_pricing_url);
-    const pill = document.getElementById('planPill');
-    const cardFree = document.getElementById('cardFree');
-    const cardPro = document.getElementById('cardPro');
-    const freeBadge = document.getElementById('freeBadge');
-    const proBadge = document.getElementById('proBadge');
-    const topBtn = document.getElementById('upgradeTopBtn');
-    const proBtn = document.getElementById('btnChoosePro');
-    const freeBtn = document.getElementById('btnChooseFree');
-    if(d.is_pro){
-      if(pill) pill.textContent = d.current_plan || 'Pro Plan ($14.00/mo · Active)';
-      if(cardFree) cardFree.classList.remove('active');
-      if(cardPro) cardPro.classList.add('active');
-      if(freeBadge){ freeBadge.textContent = 'Downgrade Option'; freeBadge.className = 'pill'; }
-      if(proBadge){ proBadge.textContent = 'Active Plan'; proBadge.className = 'pill live'; }
-      if(topBtn) topBtn.textContent = 'Manage / Change Plan (Pro Active)';
-      if(proBtn) proBtn.textContent = 'Manage Active Pro Plan';
-      if(freeBtn) freeBtn.textContent = 'Downgrade to Free Starter ($0/mo)';
-    }else{
-      if(pill) pill.textContent = d.current_plan || 'Free Starter ($0/mo)';
-      if(cardFree) cardFree.classList.add('active');
-      if(cardPro) cardPro.classList.remove('active');
-      if(freeBadge){ freeBadge.textContent = 'Active'; freeBadge.className = 'pill live'; }
-      if(proBadge){ proBadge.textContent = '7-Day Free Trial'; proBadge.className = 'pill'; }
-      if(topBtn) topBtn.textContent = 'Upgrade Pro ($14/mo · 7-Day Trial)';
-      if(proBtn) proBtn.textContent = 'Upgrade Pro ($14/mo · 7-Day Trial)';
-      if(freeBtn) freeBtn.textContent = 'Manage / Confirm Free Starter';
+    let r = await fetch(url);
+    let d = r.ok ? await r.json() : null;
+    if((!r.ok || !d?.authenticated) && headers.Authorization){
+      r = await fetch(url, { headers });
+      d = r.ok ? await r.json() : null;
     }
+    if(!r.ok || !d) return;
+    if(d.authenticated && d.shop) applySessionShop(d.shop);
+    if(d.managed_pricing_url) syncPricingLinks(d.managed_pricing_url);
+    const pro = Boolean(d.is_pro);
+    if($('planPill')) $('planPill').textContent = d.current_plan || (pro ? 'Pro Plan ($14.00/mo · Active)' : 'Free Starter ($0/mo)');
+    if($('cardFree')) $('cardFree').classList.toggle('active', !pro);
+    if($('cardPro')) $('cardPro').classList.toggle('active', pro);
+    if($('freeBadge')){ $('freeBadge').textContent = pro ? 'Downgrade Option' : 'Active'; $('freeBadge').className = pro ? 'pill' : 'pill live'; }
+    if($('proBadge')){ $('proBadge').textContent = pro ? 'Active Plan' : '7-Day Free Trial'; $('proBadge').className = pro ? 'pill live' : 'pill'; }
+    if($('upgradeTopBtn')) $('upgradeTopBtn').textContent = pro ? 'Manage / Change Plan (Pro Active)' : 'Upgrade Pro ($14/mo · 7-Day Trial)';
+    if($('btnChoosePro')) $('btnChoosePro').textContent = pro ? 'Manage Active Pro Plan' : 'Upgrade Pro ($14/mo · 7-Day Trial)';
+    if($('btnChooseFree')) $('btnChooseFree').textContent = pro ? 'Downgrade to Free Starter ($0/mo)' : 'Manage / Confirm Free Starter';
   }catch{}
 }
 async function runScan(){
-  const shop=document.getElementById('shop').value.trim();
-  const out=document.getElementById('out');
-  out.textContent='Scanning live Shopify catalog + FR RappelConso & US CPSC safety recall feeds...';
+  const shop = $('shop').value.trim();
+  const out = $('out');
+  out.textContent = 'Scanning live Shopify catalog + FR RappelConso & US CPSC safety recall feeds...';
   const headers = await authHeaders();
-  const r=await fetch('/api/scan?shop='+encodeURIComponent(shop), { headers });
-  const d=await r.json();
-  if(!r.ok){out.textContent=d.error||'Scan failed';return;}
+  const r = await fetch('/api/scan?shop=' + encodeURIComponent(shop), { headers });
+  const d = await r.json();
+  if(!r.ok){ out.textContent = d.error || 'Scan failed'; return; }
   lastLlms = d.generated_llms_txt || '';
   const alertsHtml = (d.recall_alerts||[]).length
     ? (d.recall_alerts||[]).map(a=>'<div class="alert"><strong>'+esc(a.product_title)+'</strong> — '+esc(a.match_reason)+' ('+esc(a.recall_source)+' '+esc(a.recall_reference)+')</div>').join('')
     : '<p class="good">Zero active GTIN or brand safety recall matches across '+Number(d.global_recalls_checked)+' live EU/US recalls.</p>';
-  out.innerHTML=\`
+  out.innerHTML = \`
     <div class="kpi">
       <div class="k"><b>\${Number(d.ai_shopping_geo_score)}/100</b><span>AI Shopping GEO</span></div>
       <div class="k"><b>\${Number(d.products_scanned)}</b><span>SKUs Scanned</span></div>
@@ -266,43 +377,32 @@ async function runScan(){
     </div>
     <pre>\${esc(lastLlms)}</pre>\`;
 }
-function copyLlms(){if(lastLlms && navigator.clipboard){navigator.clipboard.writeText(lastLlms);}}
+function copyLlms(){ if(lastLlms && navigator.clipboard) navigator.clipboard.writeText(lastLlms); }
 function downloadLlms(){
   if(!lastLlms) return;
-  const a=document.createElement('a');
-  a.href=URL.createObjectURL(new Blob([lastLlms],{type:'text/markdown'}));
-  a.download='llms.txt';
+  const blobUrl = URL.createObjectURL(new Blob([lastLlms], { type: 'text/markdown' }));
+  const a = document.createElement('a');
+  a.href = blobUrl;
+  a.download = 'llms.txt';
   a.click();
+  setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
 }
 async function pingEmbeddedSession(){
-  const badge = document.getElementById('authStatus');
+  const badge = $('authStatus');
+  const onVerified = (d) => {
+    applySessionShop(d.shop);
+    if(badge) badge.innerHTML = '<span class="good">✓ Shopify App Bridge Connected · Session Token Verified (' + esc(d.shop) + ')</span>';
+    return true;
+  };
   try{
     const autoRes = await fetch('/api/session-check');
-    if(autoRes.ok){
-      const d = await autoRes.json();
-      if(d.shop){
-        const inp = document.getElementById('shop');
-        if(inp && !inp.value.endsWith('.myshopify.com')) inp.value = d.shop;
-        syncPricingLinks(derivePricingUrl(d.shop));
-      }
-      if(badge) badge.innerHTML = '<span class="good">✓ Shopify App Bridge Connected · Session Token Verified (' + esc(d.shop) + ')</span>';
-      return true;
-    }
+    if(autoRes.ok) return onVerified(await autoRes.json());
   }catch{}
   const headers = await authHeaders();
   if(!headers.Authorization) return false;
   try{
     const r = await fetch('/api/session-check', { headers });
-    const d = await r.json();
-    if(r.ok){
-      if(d.shop){
-        const inp = document.getElementById('shop');
-        if(inp && !inp.value.endsWith('.myshopify.com')) inp.value = d.shop;
-        syncPricingLinks(derivePricingUrl(d.shop));
-      }
-      if(badge) badge.innerHTML = '<span class="good">✓ Shopify App Bridge Connected · Session Token Verified (' + esc(d.shop) + ')</span>';
-      return true;
-    }
+    if(r.ok) return onVerified(await r.json());
   }catch{}
   return false;
 }
@@ -315,11 +415,12 @@ window.addEventListener('DOMContentLoaded', async () => {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const path = url.pathname.replace(/\/+$/, '') || '/';
-    const clientId = env?.SHOPIFY_API_KEY || DEFAULT_CLIENT_ID;
+    const clientId = String(env?.SHOPIFY_API_KEY || DEFAULT_CLIENT_ID).trim();
     const apiVersion = env?.SHOPIFY_API_VERSION || '2026-01';
+    const appHandle = env?.SHOPIFY_APP_HANDLE || DEFAULT_APP_HANDLE;
 
     if (path === '/health') {
       return json({
@@ -332,56 +433,49 @@ export default {
       });
     }
     if (path === '/demo.mp4' && (request.method === 'GET' || request.method === 'HEAD')) {
-      const range = request.headers.get('range');
-      const upstream = await fetch(DEMO_MP4_SOURCE, {
-        method: request.method,
-        headers: range ? { range } : {},
+      return proxyStaticAsset(request, ctx, {
+        cacheUrl: `${url.origin}/demo.mp4`,
+        sourceUrl: DEMO_MP4_SOURCE,
+        contentType: 'video/mp4',
+        cacheControl: 'public, max-age=86400, stale-while-revalidate=86400',
+        acceptRanges: true,
+        contentDisposition: 'inline; filename="ultrathink-shopify-demo.mp4"',
+        fallbackStatus: 502,
+        errorMessage: 'Demo video unavailable',
       });
-      if (!upstream.ok && upstream.status !== 206) return json({ error: 'Demo video unavailable' }, 502);
-      const headers = new Headers({
-        'content-type': 'video/mp4',
-        'accept-ranges': 'bytes',
-        'cache-control': 'public, max-age=86400',
-        'content-disposition': 'inline; filename="ultrathink-shopify-demo.mp4"',
-      });
-      for (const h of ['content-length', 'content-range', 'etag']) {
-        const v = upstream.headers.get(h);
-        if (v) headers.set(h, v);
-      }
-      return new Response(request.method === 'HEAD' ? null : upstream.body, { status: upstream.status, headers });
     }
-    const appHandle = env?.SHOPIFY_APP_HANDLE || DEFAULT_APP_HANDLE;
     if (path === '/proof-billing.png' && (request.method === 'GET' || request.method === 'HEAD')) {
-      const upstream = await fetch(`${PROOF_RAW_BASE}billing_fix_proof.png`, { method: request.method });
-      if (!upstream.ok) return json({ error: 'Proof image unavailable' }, 404);
-      return new Response(request.method === 'HEAD' ? null : upstream.body, {
-        status: 200,
-        headers: { 'content-type': 'image/png', 'cache-control': 'public, max-age=3600' },
+      return proxyStaticAsset(request, ctx, {
+        cacheUrl: `${url.origin}/proof-billing.png`,
+        sourceUrl: `${PROOF_RAW_BASE}billing_fix_proof.png`,
+        contentType: 'image/png',
+        cacheControl: 'public, max-age=3600, stale-while-revalidate=86400',
+        acceptRanges: false,
+        contentDisposition: '',
+        fallbackStatus: 404,
+        errorMessage: 'Proof image unavailable',
       });
     }
     if (path === '/' || path === '/app' || (path.startsWith('/app/') && !path.startsWith('/app/webhooks/'))) {
-      const shopParam = url.searchParams.get('shop') || '';
+      const shopParam = normalizeShopParam(url.searchParams.get('shop'));
       const hasEmbedded = url.searchParams.get('embedded') === '1' || url.searchParams.has('id_token');
-      const hasSessionCookie = Boolean(readCookie(request.headers.get('cookie') || '', SESSION_COOKIE_NAME));
-      // Shopify Automated Check: top-level install with valid shop + hmac (non-embedded, no session) immediately starts OAuth
-      if (isValidShopDomain(shopParam) && url.searchParams.has('hmac') && !hasEmbedded && !hasSessionCookie) {
-        const state = randomHex(16);
-        const redirectUri = encodeURIComponent(`${url.origin}/auth/callback`);
-        const target = `https://${shopParam}/admin/oauth/authorize?client_id=${encodeURIComponent(clientId)}&scope=read_products,read_themes&redirect_uri=${redirectUri}&state=${state}`;
-        return new Response(null, {
-          status: 302,
-          headers: {
-            location: target,
-            'set-cookie': `${STATE_COOKIE_NAME}=${state}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600`,
-          },
-        });
+      // Shopify Automated Check: top-level install with valid shop + hmac (non-embedded, no valid fresh session for this shop) immediately starts OAuth
+      if (isValidShopDomain(shopParam) && url.searchParams.has('hmac') && !hasEmbedded) {
+        const secret = String(env?.SHOPIFY_API_SECRET || '').trim();
+        const sealedCookie = readCookie(request.headers.get('cookie') || '', SESSION_COOKIE_NAME);
+        const opened = sealedCookie && secret ? await openTokenCookie(sealedCookie, secret) : null;
+        const rawTs = url.searchParams.get('timestamp');
+        const reqTs = rawTs ? Number(rawTs) : 0;
+        const freshTs = !rawTs || (Number.isFinite(reqTs) && Number.isFinite(opened?.iat) && reqTs <= opened.iat + 5);
+        if (opened?.shop !== shopParam || !freshTs) return startOAuthRedirect(url.origin, shopParam, clientId);
       }
       const safeDefault = /^[a-z0-9.-]+$/i.test(shopParam) ? shopParam : 'colourpop.com';
       const managedPricingUrl = buildManagedPricingUrl(shopParam, appHandle);
-      return new Response(renderAppHtml(clientId, safeDefault, managedPricingUrl), {
+      return new Response(renderAppHtml(clientId, safeDefault, managedPricingUrl, appHandle), {
         headers: {
           'content-type': 'text/html; charset=utf-8',
           'content-security-policy': buildEmbeddedCsp(shopParam),
+          ...BASE_SEC_HEADERS,
         },
       });
     }
@@ -393,52 +487,36 @@ export default {
       return json({ ok: true, shop: res.shop, auth: 'app_bridge_jwt', managed_pricing_url: buildManagedPricingUrl(res.shop, appHandle) }, 200);
     }
     if (path === '/api/billing/status' && request.method === 'GET') {
-      const shopParam = url.searchParams.get('shop') || '';
+      const shopParam = normalizeShopParam(url.searchParams.get('shop'));
       const session = await resolveAdminSession(request, env);
-      const shop = session?.shop || (isValidShopDomain(shopParam) ? shopParam.toLowerCase() : '');
-      const managedPricingUrl = buildManagedPricingUrl(shop, appHandle);
-      if (session?.shop && session?.accessToken) {
-        try {
-          const live = await fetchActiveAppSubscriptions(session.shop, session.accessToken, apiVersion);
-          return json({
-            ok: true,
-            shop: session.shop,
-            app_handle: appHandle,
-            billing_mode: 'shopify_managed_pricing',
-            managed_pricing_url: managedPricingUrl,
-            ...live,
-          }, 200);
-        } catch (err) {
-          return json({
-            ok: true,
-            shop: session.shop,
-            app_handle: appHandle,
-            billing_mode: 'shopify_managed_pricing',
-            managed_pricing_url: managedPricingUrl,
-            current_plan: 'Free Starter ($0/mo)',
-            is_pro: false,
-            active_subscriptions: [],
-            warning: err.message,
-          }, 200);
-        }
-      }
-      return json({
+      const shop = session?.shop || (isValidShopDomain(shopParam) ? shopParam : '');
+      const base = {
         ok: true,
+        authenticated: false,
         shop: shop || null,
         app_handle: appHandle,
         billing_mode: 'shopify_managed_pricing',
-        managed_pricing_url: managedPricingUrl,
+        managed_pricing_url: buildManagedPricingUrl(shop, appHandle),
         current_plan: 'Free Starter ($0/mo)',
         is_pro: false,
         active_subscriptions: [],
-      }, 200);
+      };
+      if (session?.shop && session?.accessToken) {
+        try {
+          return json({ ...base, authenticated: true, shop: session.shop, ...(await fetchActiveAppSubscriptions(session.shop, session.accessToken, apiVersion)) });
+        } catch (err) {
+          const revoked = session.authMode === 'oauth_cookie' && err?.status === 401;
+          return json({ ...base, authenticated: err?.status !== 401, shop: session.shop, warning: err.message }, 200, revoked ? { 'set-cookie': CLEAR_SESSION_COOKIE } : {});
+        }
+      }
+      return json(base);
     }
     if (path === '/api/scan' && request.method === 'GET') {
       try {
         const session = await resolveAdminSession(request, env);
         if (session?.error) return json({ error: session.error }, 401);
         const shopTarget = session?.shop || url.searchParams.get('shop') || 'colourpop.com';
-        const res = await scanShopifyStore(shopTarget, { accessToken: session?.accessToken, apiVersion });
+        const res = await scanShopifyStore(shopTarget, { accessToken: session?.accessToken, apiVersion }, ctx);
         return json(res, 200);
       } catch (err) {
         return json({ error: err.message }, 400);
@@ -448,16 +526,16 @@ export default {
       return json(buildBillingMutation(`${url.origin}/app`, env?.PRO_PRICE_USD || '14.00', env?.TRIAL_DAYS || 7), 200);
     }
     if (path === '/api/billing/subscribe' && request.method === 'POST') {
-      const auth = request.headers.get('authorization') || '';
       const secret = String(env?.SHOPIFY_API_SECRET || '').trim();
+      const auth = request.headers.get('authorization') || '';
       let shop = '';
       if (auth.toLowerCase().startsWith('bearer ')) {
         const verified = await verifySessionTokenJwt(auth.slice(7).trim(), clientId, secret);
         if (verified?.shop) shop = verified.shop;
-      }
-      if (!shop) {
-        const session = await resolveAdminSession(request, env);
-        if (session?.shop) shop = session.shop;
+      } else {
+        const sealed = readCookie(request.headers.get('cookie') || '', SESSION_COOKIE_NAME);
+        const opened = sealed && secret ? await openTokenCookie(sealed, secret) : null;
+        if (opened?.shop) shop = opened.shop;
       }
       if (!shop) return json({ error: 'Shopify Admin authentication required for billing' }, 401);
       const managedPricingUrl = buildManagedPricingUrl(shop, appHandle);
@@ -471,55 +549,56 @@ export default {
       }, 200);
     }
     if (path === '/auth' && request.method === 'GET') {
-      const shop = url.searchParams.get('shop') || '';
+      const shop = normalizeShopParam(url.searchParams.get('shop'));
       if (!isValidShopDomain(shop)) return json({ error: 'Invalid .myshopify.com shop domain' }, 400);
       if (!clientId) return json({ error: 'SHOPIFY_API_KEY not configured' }, 503);
-      const state = randomHex(16);
-      const redirectUri = encodeURIComponent(`${url.origin}/auth/callback`);
-      const target = `https://${shop}/admin/oauth/authorize?client_id=${encodeURIComponent(clientId)}&scope=read_products,read_themes&redirect_uri=${redirectUri}&state=${state}`;
-      return new Response(null, {
-        status: 302,
-        headers: {
-          location: target,
-          'set-cookie': `${STATE_COOKIE_NAME}=${state}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600`,
-        },
-      });
+      return startOAuthRedirect(url.origin, shop, clientId);
     }
     if (path === '/auth/callback' && request.method === 'GET') {
-      const shop = url.searchParams.get('shop') || '';
+      const shop = normalizeShopParam(url.searchParams.get('shop'));
       if (!isValidShopDomain(shop)) return json({ error: 'Invalid shop domain' }, 400);
       const secret = String(env?.SHOPIFY_API_SECRET || '').trim();
       const ok = await verifyOAuthHmac(url.searchParams, secret);
       if (!ok) return json({ error: 'Invalid Shopify OAuth HMAC signature' }, 401);
       const reqState = url.searchParams.get('state') || '';
       const cookieState = readCookie(request.headers.get('cookie') || '', STATE_COOKIE_NAME);
-      if (cookieState && reqState !== cookieState) return json({ error: 'OAuth state mismatch' }, 403);
       const code = url.searchParams.get('code') || '';
-      if (code && env?.SHOPIFY_TEST_MODE !== '1') {
+      const isRealExchange = Boolean(code) && env?.SHOPIFY_TEST_MODE !== '1';
+      const statesMatch = Boolean(cookieState && reqState) && timingSafeEqualStrings(cookieState, reqState);
+      if (isRealExchange ? !statesMatch : Boolean(cookieState || reqState) && !statesMatch) {
+        return json({ error: 'OAuth state mismatch' }, 403, { 'set-cookie': CLEAR_STATE_COOKIE });
+      }
+      if (isRealExchange) {
         try {
           const accessToken = await exchangeOAuthCode(shop, code, clientId, secret);
-          const sealed = await sealTokenCookie({ shop, accessToken, exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SEC }, secret);
+          const nowSec = Math.floor(Date.now() / 1000);
+          const sealed = await sealTokenCookie({ shop, accessToken, iat: nowSec, exp: nowSec + SESSION_TTL_SEC }, secret);
           const host = url.searchParams.get('host') || '';
           const next = `${url.origin}/app?shop=${encodeURIComponent(shop)}${host ? `&host=${encodeURIComponent(host)}` : ''}`;
-          return new Response(null, {
-            status: 302,
-            headers: {
-              location: next,
-              'set-cookie': `${SESSION_COOKIE_NAME}=${encodeURIComponent(sealed)}; Path=/; HttpOnly; Secure; SameSite=None; Max-Age=${SESSION_TTL_SEC}`,
-            },
-          });
+          const headers = new Headers({ location: next, 'cache-control': 'no-store', ...BASE_SEC_HEADERS });
+          headers.append('set-cookie', `${SESSION_COOKIE_NAME}=${encodeURIComponent(sealed)}; Path=/; HttpOnly; Secure; SameSite=None; Max-Age=${SESSION_TTL_SEC}`);
+          headers.append('set-cookie', CLEAR_STATE_COOKIE);
+          return new Response(null, { status: 302, headers });
         } catch (err) {
-          return json({ error: err.message }, 502);
+          return json({ error: err.message }, 502, { 'set-cookie': CLEAR_STATE_COOKIE });
         }
       }
-      return json({ status: 'oauth_hmac_verified', shop, next: `${url.origin}/app?shop=${encodeURIComponent(shop)}` }, 200);
+      return json(
+        { status: 'oauth_hmac_verified', shop, next: `${url.origin}/app?shop=${encodeURIComponent(shop)}` },
+        200,
+        { 'set-cookie': CLEAR_STATE_COOKIE },
+      );
     }
     if (path === '/webhooks/compliance' || path.startsWith('/webhooks/') || path.startsWith('/app/webhooks/')) {
       if (request.method !== 'POST') return json({ error: 'Method Not Allowed' }, 405);
-      const raw = await request.text();
+      const cl = Number(request.headers.get('content-length') || 0);
+      if (Number.isFinite(cl) && cl > MAX_WEBHOOK_BYTES) return json({ error: 'Payload Too Large' }, 413);
+      const rawBytes = new Uint8Array(await request.arrayBuffer());
+      if (rawBytes.byteLength > MAX_WEBHOOK_BYTES) return json({ error: 'Payload Too Large' }, 413);
       const hmac = request.headers.get('x-shopify-hmac-sha256') || '';
-      const valid = await verifyWebhookHmac(raw, hmac, String(env?.SHOPIFY_API_SECRET || '').trim());
-      if (!valid) return json({ error: 'Invalid webhook HMAC signature' }, 401);
+      if (!(await verifyWebhookHmac(rawBytes, hmac, String(env?.SHOPIFY_API_SECRET || '').trim()))) {
+        return json({ error: 'Invalid webhook HMAC signature' }, 401);
+      }
       return json({ ok: true, topic: request.headers.get('x-shopify-topic') || 'compliance', pii_stored: false }, 200);
     }
     return json({ error: 'Not found' }, 404);
