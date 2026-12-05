@@ -190,6 +190,20 @@ function safeInlineJson(value) {
   return JSON.stringify(value).replace(/</g, '\\u003c');
 }
 
+const APP_HTML_MEMO = new Map();
+const HTML_ENC = new TextEncoder();
+
+function renderAppHtmlBytes(clientId, defaultShop = 'colourpop.com', managedPricingUrl = buildManagedPricingUrl(defaultShop), appHandle = DEFAULT_APP_HANDLE) {
+  const key = `${clientId}|${defaultShop}|${managedPricingUrl}|${appHandle}`;
+  let bytes = APP_HTML_MEMO.get(key);
+  if (bytes) return bytes;
+  const html = renderAppHtml(clientId, defaultShop, managedPricingUrl, appHandle);
+  bytes = HTML_ENC.encode(html);
+  if (APP_HTML_MEMO.size >= 64) APP_HTML_MEMO.delete(APP_HTML_MEMO.keys().next().value);
+  APP_HTML_MEMO.set(key, bytes);
+  return bytes;
+}
+
 function renderAppHtml(clientId, defaultShop = 'colourpop.com', managedPricingUrl = buildManagedPricingUrl(defaultShop), appHandle = DEFAULT_APP_HANDLE) {
   const safeAppHandle = String(appHandle || DEFAULT_APP_HANDLE).trim().replace(/[^a-z0-9-]/gi, '') || DEFAULT_APP_HANDLE;
   const safeClientId = String(clientId || '').replace(/"/g, '&quot;');
@@ -214,7 +228,7 @@ function renderAppHtml(clientId, defaultShop = 'colourpop.com', managedPricingUr
     input{flex:1;min-width:240px;background:#020617;color:#e2e8f0;border:1px solid #334155;border-radius:8px;padding:10px;font:13px ui-monospace,monospace}
     button,a.btn{display:inline-flex;align-items:center;justify-content:center;padding:10px 16px;border-radius:8px;border:1px solid #22d3ee;background:var(--acc);color:#04111d;font-weight:800;cursor:pointer;text-decoration:none;font-size:13px}
     button.sec,a.btn.sec{background:#0b1324;color:#e2e8f0;border-color:#334155}
-    .kpi{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:14px 0}
+    .kpi{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:14px 0}@media(max-width:560px){.kpi{grid-template-columns:repeat(2,1fr)}}
     .k{background:#020617;border:1px solid var(--line);border-radius:10px;padding:12px;text-align:center}
     .k b{display:block;font-size:22px;color:#38bdf8} .k span{font-size:11px;color:var(--mut)}
     .plans{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-top:12px}
@@ -471,9 +485,10 @@ export default {
       }
       const safeDefault = /^[a-z0-9.-]+$/i.test(shopParam) ? shopParam : 'colourpop.com';
       const managedPricingUrl = buildManagedPricingUrl(shopParam, appHandle);
-      return new Response(renderAppHtml(clientId, safeDefault, managedPricingUrl, appHandle), {
+      return new Response(renderAppHtmlBytes(clientId, safeDefault, managedPricingUrl, appHandle), {
         headers: {
           'content-type': 'text/html; charset=utf-8',
+          'cache-control': 'private, no-store',
           'content-security-policy': buildEmbeddedCsp(shopParam),
           ...BASE_SEC_HEADERS,
         },
