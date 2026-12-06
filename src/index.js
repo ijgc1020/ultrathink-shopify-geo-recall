@@ -241,53 +241,72 @@ function renderAppHtml(clientId, defaultShop = 'colourpop.com', managedPricingUr
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
   <meta name="shopify-api-key" content="${safeClientId}" />
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23060b14'/%3E%3Cpath d='M16 5.5 25 9.2v6.6c0 5.4-3.8 9.6-9 10.7-5.2-1.1-9-5.3-9-10.7V9.2L16 5.5z' fill='none' stroke='%2322d3ee' stroke-width='2.2' stroke-linejoin='round'/%3E%3Cpath d='m12.3 16.2 2.5 2.5 5-5.2' fill='none' stroke='%2334d399' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230c0d0f'/%3E%3Cpath d='M16 5.5 25 9.2v6.6c0 5.4-3.8 9.6-9 10.7-5.2-1.1-9-5.3-9-10.7V9.2L16 5.5z' fill='none' stroke='%2310b981' stroke-width='2.2' stroke-linejoin='round'/%3E%3Cpath d='m12.3 16.2 2.5 2.5 5-5.2' fill='none' stroke='%23f4f4f5' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
   <script src="https://cdn.shopify.com/shopifycloud/app-bridge.js"></script>
   <title>Ultrathink GEO &amp; Recall Shield — Shopify AI Shopping &amp; EU GPSR App</title>
   <style>
     :root{
       --s1:4px;--s2:8px;--s3:12px;--s4:16px;--s5:24px;--s6:32px;--s7:48px;
-      --r-card:16px;--r-inner:10px;--r-ctrl:8px;--r-pill:999px;
-      --bg:#060b14;--card:#0c1424;--card-hover:#101b30;--well:#050912;
-      --line:rgba(148,163,184,.16);--line-strong:rgba(148,163,184,.28);
-      --fg:#f1f5f9;--fg-soft:#cbd5e1;--mut:#94a3b8;
-      --acc:#22d3ee;--acc-hover:#38e0f7;--acc-ink:#04111d;--acc-soft:rgba(34,211,238,.12);--acc-line:rgba(34,211,238,.34);
-      --ok:#34d399;--ok-soft:rgba(16,185,129,.14);--ok-line:rgba(52,211,153,.36);
-      --warn:#fbbf24;--warn-soft:rgba(245,158,11,.14);--warn-line:rgba(251,191,36,.36);
-      --bad:#fda4af;--bad-accent:#f87171;--bad-soft:rgba(239,68,68,.14);--bad-line:rgba(248,113,113,.38);
-      --shadow-card:0 1px 2px rgba(0,0,0,.38),0 14px 32px -10px rgba(0,0,0,.48);
-      --shadow-toast:0 12px 32px -6px rgba(0,0,0,.68),0 0 0 1px rgba(148,163,184,.22);
+      --r-card:14px;--r-inner:10px;--r-ctrl:8px;--r-pill:999px;
+      --bg:#0c0d0f;--surf-1:#131519;--surf-1-hover:#1a1d23;--surf-2:#090a0c;
+      --line:rgba(255,255,255,.09);--line-strong:rgba(255,255,255,.16);--line-hover:rgba(255,255,255,.26);
+      --fg:#f4f4f5;--fg-soft:#d4d4d8;--mut:#9c9fa8;
+      --acc:#10b981;--acc-hover:#20c992;--acc-fg:#03150e;--acc-soft:rgba(16,185,129,.11);--acc-line:rgba(16,185,129,.30);
+      --ok:#34d399;--ok-soft:rgba(16,185,129,.12);--ok-line:rgba(52,211,153,.30);
+      --warn:#f5b942;--warn-soft:rgba(245,158,11,.12);--warn-line:rgba(245,185,66,.32);
+      --bad:#fca5a5;--bad-accent:#f87171;--bad-soft:rgba(239,68,68,.12);--bad-line:rgba(248,113,113,.34);
+      --shadow-card:0 1px 2px rgba(0,0,0,.45),0 12px 28px -12px rgba(0,0,0,.55);
+      --shadow-toast:0 14px 32px -8px rgba(0,0,0,.72),0 0 0 1px rgba(255,255,255,.12);
     }
-    @supports (color: oklch(0.76 0.13 205)){
+    @supports (color: oklch(0.71 0.14 162)){
       :root{
-        --bg:oklch(0.148 0.022 258);
-        --card:oklch(0.196 0.026 256);
-        --card-hover:oklch(0.222 0.028 256);
-        --well:oklch(0.132 0.020 258);
-        --fg:oklch(0.968 0.008 248);
-        --fg-soft:oklch(0.865 0.016 250);
-        --mut:oklch(0.715 0.024 252);
-        --acc:oklch(0.76 0.13 205);
-        --acc-hover:oklch(0.81 0.135 203);
-        --acc-ink:oklch(0.14 0.025 245);
-        --ok:oklch(0.77 0.145 162);
-        --warn:oklch(0.82 0.145 84);
-        --bad:oklch(0.80 0.115 14);
-        --bad-accent:oklch(0.70 0.18 22);
+        --bg:oklch(0.16 0.004 260);
+        --surf-1:oklch(0.195 0.005 260);
+        --surf-1-hover:oklch(0.228 0.006 260);
+        --surf-2:oklch(0.14 0.003 260);
+        --fg:oklch(0.968 0.002 260);
+        --fg-soft:oklch(0.868 0.004 260);
+        --mut:oklch(0.705 0.006 260);
+        --acc:oklch(0.71 0.14 162);
+        --acc-hover:oklch(0.755 0.142 162);
+        --acc-fg:oklch(0.145 0.028 162);
+        --ok:oklch(0.775 0.135 162);
+        --warn:oklch(0.81 0.135 82);
+        --bad:oklch(0.80 0.11 18);
+        --bad-accent:oklch(0.70 0.175 22);
       }
     }
     *,*::before,*::after{box-sizing:border-box}
     html,body{margin:0;padding:0;overflow-x:clip}
     body{
+      position:relative;
       min-height:100vh;
       background:var(--bg);
-      background-image:radial-gradient(ellipse 80% 420px at 50% -140px,rgba(34,211,238,.08),transparent 72%);
       color:var(--fg);
       font:400 14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif;
       -webkit-font-smoothing:antialiased;
       text-rendering:optimizeLegibility;
     }
+    body::before{
+      content:"";
+      position:fixed;
+      inset:0 0 auto 0;
+      height:280px;
+      pointer-events:none;
+      z-index:0;
+      background-image:
+        linear-gradient(90deg,transparent 0%,rgba(16,185,129,.42) 22%,rgba(16,185,129,.42) 78%,transparent 100%),
+        linear-gradient(to right,rgba(255,255,255,.03) 1px,transparent 1px),
+        linear-gradient(to bottom,rgba(255,255,255,.03) 1px,transparent 1px);
+      background-size:100% 1px,32px 32px,32px 32px;
+      background-position:0 0,top center,top center;
+      background-repeat:no-repeat,repeat,repeat;
+      -webkit-mask-image:linear-gradient(to bottom,rgba(0,0,0,.95) 0%,rgba(0,0,0,.45) 45%,transparent 100%);
+      mask-image:linear-gradient(to bottom,rgba(0,0,0,.95) 0%,rgba(0,0,0,.45) 45%,transparent 100%);
+    }
     .wrap{
+      position:relative;
+      z-index:1;
       max-width:960px;
       margin:0 auto;
       padding:max(var(--s6),env(safe-area-inset-top)) max(var(--s5),env(safe-area-inset-right)) max(var(--s7),env(safe-area-inset-bottom)) max(var(--s5),env(safe-area-inset-left));
@@ -296,17 +315,17 @@ function renderAppHtml(clientId, defaultShop = 'colourpop.com', managedPricingUr
     .ico-xs{width:14px;height:14px;flex:none;display:inline-block}
     .ico-lg{width:20px;height:20px;flex:none;display:inline-block}
     .num{font-variant-numeric:tabular-nums}
-    .hdr{margin-bottom:var(--s5)}
+    .hdr{padding-bottom:var(--s5);margin-bottom:var(--s5);border-bottom:1px solid var(--line)}
     .hdr-meta{display:flex;align-items:center;justify-content:space-between;gap:var(--s3);flex-wrap:wrap}
     .brand-lockup{display:flex;align-items:center;gap:var(--s3);min-width:0}
     .brand-mark{
       width:40px;height:40px;flex:none;
       display:grid;place-items:center;
       border-radius:var(--r-inner);
-      background:linear-gradient(155deg,rgba(34,211,238,.18),rgba(16,185,129,.08));
+      background:var(--surf-1);
       border:1px solid var(--acc-line);
       color:var(--acc);
-      box-shadow:inset 0 1px 0 rgba(255,255,255,.14),0 4px 14px -4px rgba(34,211,238,.25);
+      box-shadow:inset 0 1px 0 rgba(255,255,255,.05),0 1px 2px rgba(0,0,0,.45);
     }
     .brand-text{min-width:0}
     .brand{font-size:11px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--acc);line-height:1.3}
@@ -328,23 +347,23 @@ function renderAppHtml(clientId, defaultShop = 'colourpop.com', managedPricingUr
       font-size:.9em;
       padding:2px 6px;
       border-radius:6px;
-      background:rgba(148,163,184,.12);
-      border:1px solid rgba(148,163,184,.18);
+      background:rgba(255,255,255,.06);
+      border:1px solid var(--line);
       color:var(--fg);
     }
     .code-chip{font-size:.82em;font-weight:600;color:var(--acc);background:var(--acc-soft);border-color:var(--acc-line);vertical-align:0.04em}
     .card{
-      background:var(--card);
+      background:var(--surf-1);
       border:1px solid var(--line);
       border-radius:var(--r-card);
       padding:var(--s5);
       margin-bottom:var(--s4);
-      box-shadow:inset 0 1px 0 rgba(255,255,255,.06),var(--shadow-card);
+      box-shadow:inset 0 1px 0 rgba(255,255,255,.05),var(--shadow-card);
     }
     .sec-head,.billing-head{display:flex;align-items:flex-start;justify-content:space-between;gap:var(--s3);flex-wrap:wrap;margin-bottom:var(--s4)}
     .sec-title{display:flex;align-items:center;gap:var(--s2);color:var(--fg)}
     .sec-title .ico{color:var(--acc)}
-    .feed-tag{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--mut);padding:4px 10px;border-radius:var(--r-pill);background:var(--well);border:1px solid var(--line)}
+    .feed-tag{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--mut);padding:4px 10px;border-radius:var(--r-pill);background:var(--surf-2);border:1px solid var(--line)}
     .feed-tag .ico-xs{color:var(--acc)}
     .scan-form{display:flex;flex-direction:column;gap:var(--s2)}
     .field-label{display:inline-block;font-size:12.5px;font-weight:600;color:var(--fg-soft);letter-spacing:-0.006em}
@@ -354,7 +373,7 @@ function renderAppHtml(clientId, defaultShop = 'colourpop.com', managedPricingUr
     input{
       width:100%;min-width:0;min-height:44px;
       padding:10px 12px 10px 38px;
-      background:var(--well);
+      background:var(--surf-2);
       color:var(--fg);
       border:1px solid var(--line-strong);
       border-radius:var(--r-ctrl);
@@ -362,7 +381,7 @@ function renderAppHtml(clientId, defaultShop = 'colourpop.com', managedPricingUr
       transition:border-color .15s ease,box-shadow .15s ease;
     }
     input::placeholder{color:var(--mut);opacity:.72}
-    input:hover{border-color:rgba(148,163,184,.44)}
+    input:hover{border-color:var(--line-hover)}
     .field-hint{margin:0;font-size:12.5px;color:var(--mut);line-height:1.5}
     button,a.btn{
       display:inline-flex;align-items:center;justify-content:center;gap:var(--s2);
@@ -374,20 +393,20 @@ function renderAppHtml(clientId, defaultShop = 'colourpop.com', managedPricingUr
       transition:background-color .15s ease,border-color .15s ease,color .15s ease,transform .12s ease,box-shadow .15s ease;
     }
     .btn-primary{
-      background:var(--acc);color:var(--acc-ink);
-      border:1px solid transparent;
-      box-shadow:inset 0 1px 0 rgba(255,255,255,.38),0 1px 2px rgba(0,0,0,.35);
+      background:var(--acc);color:var(--acc-fg);
+      border:1px solid rgba(255,255,255,.12);
+      box-shadow:inset 0 1px 0 rgba(255,255,255,.22),0 1px 2px rgba(0,0,0,.45);
     }
     .btn-primary:hover:not(:disabled){
       background:var(--acc-hover);
-      box-shadow:inset 0 1px 0 rgba(255,255,255,.45),0 6px 18px -4px rgba(34,211,238,.36);
+      box-shadow:inset 0 1px 0 rgba(255,255,255,.28),0 2px 6px rgba(0,0,0,.5);
     }
     .btn-sec{
-      background:rgba(15,23,42,.82);color:var(--fg);
+      background:rgba(255,255,255,.04);color:var(--fg);
       border:1px solid var(--line-strong);
       box-shadow:inset 0 1px 0 rgba(255,255,255,.05);
     }
-    .btn-sec:hover:not(:disabled){background:var(--card-hover);border-color:rgba(148,163,184,.46)}
+    .btn-sec:hover:not(:disabled){background:var(--surf-1-hover);border-color:var(--line-hover)}
     .btn-sm{min-height:36px;padding:0 var(--s3);font-size:12.5px}
     .btn-full{width:100%}
     button:disabled{opacity:.72;cursor:wait}
@@ -407,7 +426,7 @@ function renderAppHtml(clientId, defaultShop = 'colourpop.com', managedPricingUr
     .empty-state{
       display:flex;align-items:flex-start;gap:var(--s4);
       padding:var(--s5);
-      background:var(--well);
+      background:var(--surf-2);
       border:1px dashed var(--line-strong);
       border-radius:var(--r-inner);
     }
@@ -422,7 +441,7 @@ function renderAppHtml(clientId, defaultShop = 'colourpop.com', managedPricingUr
     .empty-desc{margin:0;font-size:13px;color:var(--mut);line-height:1.55}
     .kpi{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--s3);margin:0 0 var(--s4)}
     .k{
-      background:var(--well);
+      background:var(--surf-2);
       border:1px solid var(--line);
       border-radius:var(--r-inner);
       padding:var(--s4);
@@ -439,7 +458,7 @@ function renderAppHtml(clientId, defaultShop = 'colourpop.com', managedPricingUr
     .k-val.acc{color:var(--acc)} .k-val.ok{color:var(--ok)} .k-val.warn{color:var(--warn)} .k-val.bad{color:var(--bad)}
     .k-sub{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--mut);font-variant-numeric:tabular-nums;min-width:0}
     .k-sub.ok{color:var(--ok)} .k-sub.warn{color:var(--warn)} .k-sub.bad{color:var(--bad)}
-    .meter{height:4px;border-radius:var(--r-pill);background:rgba(148,163,184,.16);overflow:hidden;margin-top:2px}
+    .meter{height:4px;border-radius:var(--r-pill);background:rgba(255,255,255,.09);overflow:hidden;margin-top:2px}
     .meter-fill{display:block;height:100%;border-radius:var(--r-pill)}
     .meter-fill.ok{background:var(--ok)} .meter-fill.acc{background:var(--acc)} .meter-fill.warn{background:var(--warn)}
     .status-card{
@@ -458,7 +477,7 @@ function renderAppHtml(clientId, defaultShop = 'colourpop.com', managedPricingUr
     .status-card strong{display:block;font-size:14px;font-weight:600;color:var(--fg);margin-bottom:2px}
     .status-desc{margin:0;font-size:13px;color:var(--fg-soft);line-height:1.5}
     .recall-panel{
-      background:rgba(38,13,22,.82);
+      background:rgba(26,14,16,.9);
       border:1px solid var(--bad-line);
       border-radius:var(--r-inner);
       padding:var(--s4);
@@ -470,7 +489,7 @@ function renderAppHtml(clientId, defaultShop = 'colourpop.com', managedPricingUr
     .recall-list{display:flex;flex-direction:column;gap:var(--s2)}
     .alert{
       display:flex;align-items:flex-start;gap:var(--s3);
-      background:var(--well);
+      background:var(--surf-2);
       border:1px solid var(--bad-line);
       border-radius:var(--r-inner);
       padding:var(--s3) var(--s4);
@@ -485,7 +504,7 @@ function renderAppHtml(clientId, defaultShop = 'colourpop.com', managedPricingUr
     .alert-link{display:inline-flex;align-items:center;gap:4px;color:var(--acc);font-weight:600;text-decoration:none}
     .alert-link:hover{text-decoration:underline;text-underline-offset:2px}
     .code-panel{
-      background:var(--well);
+      background:var(--surf-2);
       border:1px solid var(--line);
       border-radius:var(--r-inner);
       overflow:hidden;
@@ -494,7 +513,7 @@ function renderAppHtml(clientId, defaultShop = 'colourpop.com', managedPricingUr
     .code-head{
       display:flex;align-items:center;justify-content:space-between;gap:var(--s3);flex-wrap:wrap;
       padding:var(--s3) var(--s4);
-      background:rgba(15,23,42,.55);
+      background:rgba(255,255,255,.025);
       border-bottom:1px solid var(--line);
     }
     .code-title{display:flex;align-items:center;gap:var(--s2);flex-wrap:wrap;min-width:0}
@@ -502,10 +521,10 @@ function renderAppHtml(clientId, defaultShop = 'colourpop.com', managedPricingUr
     .code-actions{display:flex;align-items:center;gap:var(--s2);flex-wrap:wrap}
     .code-well{
       margin:0;padding:var(--s4);
-      background:var(--well);
+      background:var(--surf-2);
       overflow:auto;max-height:320px;max-width:100%;
       font:12.5px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
-      color:#bae6fd;
+      color:var(--fg-soft);
       tab-size:2;
     }
     .pill{
@@ -513,7 +532,7 @@ function renderAppHtml(clientId, defaultShop = 'colourpop.com', managedPricingUr
       max-width:100%;
       padding:3px 10px;border-radius:var(--r-pill);
       font-size:11.5px;font-weight:600;line-height:1.3;
-      background:rgba(148,163,184,.12);color:var(--fg-soft);
+      background:rgba(255,255,255,.05);color:var(--fg-soft);
       border:1px solid var(--line);
       font-variant-numeric:tabular-nums;
       overflow-wrap:anywhere;
@@ -525,7 +544,7 @@ function renderAppHtml(clientId, defaultShop = 'colourpop.com', managedPricingUr
     .plan-note{color:var(--mut)}
     .plans{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--s4)}
     .plan{
-      background:var(--well);
+      background:var(--surf-2);
       border:1px solid var(--line);
       border-radius:var(--r-inner);
       padding:var(--s5);
@@ -535,8 +554,8 @@ function renderAppHtml(clientId, defaultShop = 'colourpop.com', managedPricingUr
       transition:border-color .15s ease,box-shadow .15s ease;
     }
     .plan.active{
-      border-color:var(--ok-line);
-      box-shadow:inset 0 1px 0 rgba(52,211,153,.24),0 0 0 1px rgba(16,185,129,.22);
+      border-color:var(--acc-line);
+      box-shadow:inset 0 1px 0 rgba(16,185,129,.22),0 0 0 1px rgba(16,185,129,.16);
     }
     .plan-top{display:flex;align-items:center;justify-content:space-between;gap:var(--s2);margin-bottom:var(--s2)}
     .price{display:flex;align-items:baseline;gap:6px;margin:var(--s2) 0 var(--s3);font-variant-numeric:tabular-nums}
@@ -560,7 +579,7 @@ function renderAppHtml(clientId, defaultShop = 'colourpop.com', managedPricingUr
     @keyframes spin{to{transform:rotate(360deg)}}
     .skel{
       border-radius:6px;
-      background:linear-gradient(90deg,rgba(148,163,184,.08) 25%,rgba(148,163,184,.2) 50%,rgba(148,163,184,.08) 75%);
+      background:linear-gradient(90deg,rgba(255,255,255,.04) 25%,rgba(255,255,255,.10) 50%,rgba(255,255,255,.04) 75%);
       background-size:200% 100%;
       animation:shimmer 1.4s ease-in-out infinite;
     }
@@ -580,7 +599,7 @@ function renderAppHtml(clientId, defaultShop = 'colourpop.com', managedPricingUr
       max-width:min(380px,calc(100vw - 32px));
       padding:12px var(--s4);
       border-radius:var(--r-inner);
-      background:#0f1b2e;color:var(--fg);
+      background:var(--surf-1-hover);color:var(--fg);
       border:1px solid var(--line-strong);
       box-shadow:var(--shadow-toast);
       font-size:13px;font-weight:500;
@@ -589,7 +608,7 @@ function renderAppHtml(clientId, defaultShop = 'colourpop.com', managedPricingUr
     }
     .toast.show{opacity:1;transform:translateY(0);pointer-events:auto}
     .toast.ok{border-color:var(--ok-line)} .toast.ok .ico{color:var(--ok)}
-    .toast.error{border-color:var(--bad-line);background:#220d16} .toast.error .ico{color:var(--bad-accent)}
+    .toast.error{border-color:var(--bad-line);background:#1c1012} .toast.error .ico{color:var(--bad-accent)}
     .toast.info{border-color:var(--acc-line)} .toast.info .ico{color:var(--acc)}
     @media (max-width: 720px){
       .plans{grid-template-columns:1fr}
@@ -613,7 +632,7 @@ function renderAppHtml(clientId, defaultShop = 'colourpop.com', managedPricingUr
     }
     @media (prefers-reduced-motion: reduce){
       *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important}
-      .skel{animation:none;background:rgba(148,163,184,.12)}
+      .skel{animation:none;background:rgba(255,255,255,.07)}
       .spin{animation:none}
       button:not(:disabled):active,a.btn:active{transform:none}
     }
