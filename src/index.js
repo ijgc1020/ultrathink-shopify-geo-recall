@@ -204,103 +204,537 @@ function renderAppHtmlBytes(clientId, defaultShop = 'colourpop.com', managedPric
   return bytes;
 }
 
+const UI_ICON_PATHS = {
+  shield: '<path d="M12 2.75 19.5 5.8v5.6c0 4.8-3.2 8.5-7.5 9.85-4.3-1.35-7.5-5.05-7.5-9.85V5.8L12 2.75Z"/><path d="m9.25 12.1 2 2 3.75-4"/>',
+  scan: '<path d="M3.75 7.5V5.75a2 2 0 0 1 2-2H7.5"/><path d="M16.5 3.75h1.75a2 2 0 0 1 2 2V7.5"/><path d="M20.25 16.5v1.75a2 2 0 0 1-2 2H16.5"/><path d="M7.5 20.25H5.75a2 2 0 0 1-2-2V16.5"/><path d="M7.5 12h9"/>',
+  globe: '<circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8"/><path d="M3.6 15h16.8"/><path d="M12 3a13.5 13.5 0 0 1 0 18"/><path d="M12 3a13.5 13.5 0 0 0 0 18"/>',
+  spark: '<path d="m12 3 1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3Z"/>',
+  check: '<path d="m5 12.5 4.25 4.25L19 7"/>',
+  checkCircle: '<circle cx="12" cy="12" r="9"/><path d="m8.75 12.25 2.25 2.25 4.5-4.75"/>',
+  alertTriangle: '<path d="M10.3 3.9 2.7 17.2a1.9 1.9 0 0 0 1.65 2.85h15.3a1.9 1.9 0 0 0 1.65-2.85L13.7 3.9a1.9 1.9 0 0 0-3.4 0Z"/><path d="M12 9.25v4"/><path d="M12 16.5h.01"/>',
+  shieldAlert: '<path d="M12 2.75 19.5 5.8v5.6c0 4.8-3.2 8.5-7.5 9.85-4.3-1.35-7.5-5.05-7.5-9.85V5.8L12 2.75Z"/><path d="M12 8.75v3.75"/><path d="M12 15.75h.01"/>',
+  copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+  download: '<path d="M12 3.75v11.5"/><path d="m7.75 11.25 4.25 4.25 4.25-4.25"/><path d="M4.5 19.25h15"/>',
+  external: '<path d="M14 4.5h5.5V10"/><path d="M10 14 19.5 4.5"/><path d="M18.5 14v4a1.5 1.5 0 0 1-1.5 1.5H6A1.5 1.5 0 0 1 4.5 18V7A1.5 1.5 0 0 1 6 5.5h4"/>',
+  fileText: '<path d="M14 3.5H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8.5L14 3.5Z"/><path d="M14 3.5v5h5"/><path d="M8.5 13h7"/><path d="M8.5 16.5h4.5"/>',
+  lock: '<rect x="5" y="11" width="14" height="9.5" rx="2"/><path d="M8.25 11V7.75a3.75 3.75 0 0 1 7.5 0V11"/>',
+  layers: '<path d="m12 3.5 8.5 4.5-8.5 4.5L3.5 8 12 3.5Z"/><path d="m3.5 12.25 8.5 4.5 8.5-4.5"/><path d="m3.5 16.5 8.5 4.5 8.5-4.5"/>',
+  gauge: '<path d="M4.75 16.5a8.25 8.25 0 1 1 14.5 0"/><path d="m12 13.5 3.75-3.75"/><circle cx="12" cy="13.5" r="1.25"/>',
+  info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 8h.01"/>',
+  spinner: '<path d="M12 3a9 9 0 1 1-6.36 2.64"/>',
+  radar: '<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4"/><path d="M12 12 18 6"/>',
+};
+
+function uiIcon(name, cls = 'ico') {
+  return `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${UI_ICON_PATHS[name] || ''}</svg>`;
+}
+
 function renderAppHtml(clientId, defaultShop = 'colourpop.com', managedPricingUrl = buildManagedPricingUrl(defaultShop), appHandle = DEFAULT_APP_HANDLE) {
   const safeAppHandle = String(appHandle || DEFAULT_APP_HANDLE).trim().replace(/[^a-z0-9-]/gi, '') || DEFAULT_APP_HANDLE;
   const safeClientId = String(clientId || '').replace(/"/g, '&quot;');
+  const safeDefaultShop = String(defaultShop || '').replace(/"/g, '&quot;');
   const pricingUrl = String(managedPricingUrl || buildManagedPricingUrl(defaultShop, safeAppHandle));
   const safePricingHref = pricingUrl.replace(/"/g, '&quot;');
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
   <meta name="shopify-api-key" content="${safeClientId}" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23060b14'/%3E%3Cpath d='M16 5.5 25 9.2v6.6c0 5.4-3.8 9.6-9 10.7-5.2-1.1-9-5.3-9-10.7V9.2L16 5.5z' fill='none' stroke='%2322d3ee' stroke-width='2.2' stroke-linejoin='round'/%3E%3Cpath d='m12.3 16.2 2.5 2.5 5-5.2' fill='none' stroke='%2334d399' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E" />
   <script src="https://cdn.shopify.com/shopifycloud/app-bridge.js"></script>
   <title>Ultrathink GEO &amp; Recall Shield — Shopify AI Shopping &amp; EU GPSR App</title>
   <style>
-    :root{--bg:#070d1a;--card:#0f172a;--line:#1e293b;--fg:#f8fafc;--mut:#94a3b8;--acc:#06b6d4;--ok:#10b981;--bad:#ef4444}
-    *{box-sizing:border-box} body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
-    .wrap{max-width:980px;margin:0 auto;padding:28px 18px 60px}
-    .brand{font-size:11px;font-weight:800;letter-spacing:.14em;color:var(--acc)}
-    h1{margin:4px 0 6px;font-size:24px} .sub{color:var(--mut);margin:0 0 18px}
-    .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;margin-bottom:16px}
-    .row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
-    input{flex:1;min-width:240px;background:#020617;color:#e2e8f0;border:1px solid #334155;border-radius:8px;padding:10px;font:13px ui-monospace,monospace}
-    button,a.btn{display:inline-flex;align-items:center;justify-content:center;padding:10px 16px;border-radius:8px;border:1px solid #22d3ee;background:var(--acc);color:#04111d;font-weight:800;cursor:pointer;text-decoration:none;font-size:13px}
-    button.sec,a.btn.sec{background:#0b1324;color:#e2e8f0;border-color:#334155}
-    .kpi{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin:14px 0}@media(max-width:560px){.kpi{grid-template-columns:repeat(2,1fr)}}
-    .k{background:#020617;border:1px solid var(--line);border-radius:10px;padding:12px;text-align:center}
-    .k b{display:block;font-size:22px;color:#38bdf8} .k span{font-size:11px;color:var(--mut)}
-    .plans{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-top:12px}
-    .plan{background:#020617;border:1px solid var(--line);border-radius:12px;padding:14px;display:flex;flex-direction:column;justify-content:space-between;gap:10px}
-    .plan.active{border-color:#10b981;box-shadow:0 0 0 1px rgba(16,185,129,.35)}
-    .plan h3{margin:0 0 4px;font-size:16px} .price{font-size:20px;font-weight:800;color:#38bdf8;margin:2px 0 6px}
-    .pill{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:800;background:#1e293b;color:#94a3b8}
-    .pill.live{background:rgba(16,185,129,.18);color:#34d399;border:1px solid rgba(16,185,129,.45)}
-    pre{background:#020617;border:1px solid var(--line);border-radius:10px;padding:12px;overflow:auto;max-height:300px;font:12px/1.45 ui-monospace,monospace;color:#7dd3fc}
-    .alert{background:#2a0f18;border:1px solid #7f1d1d;border-radius:10px;padding:10px 12px;margin:8px 0;font-size:13px}
-    .good{color:#34d399} .bad{color:#fca5a5}
-    .foot{margin-top:24px;font-size:12px;color:var(--mut);display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}
-    .foot a{color:#7dd3fc;text-decoration:none}
+    :root{
+      --s1:4px;--s2:8px;--s3:12px;--s4:16px;--s5:24px;--s6:32px;--s7:48px;
+      --r-card:16px;--r-inner:10px;--r-ctrl:8px;--r-pill:999px;
+      --bg:#060b14;--card:#0c1424;--card-hover:#101b30;--well:#050912;
+      --line:rgba(148,163,184,.16);--line-strong:rgba(148,163,184,.28);
+      --fg:#f1f5f9;--fg-soft:#cbd5e1;--mut:#94a3b8;
+      --acc:#22d3ee;--acc-hover:#38e0f7;--acc-ink:#04111d;--acc-soft:rgba(34,211,238,.12);--acc-line:rgba(34,211,238,.34);
+      --ok:#34d399;--ok-soft:rgba(16,185,129,.14);--ok-line:rgba(52,211,153,.36);
+      --warn:#fbbf24;--warn-soft:rgba(245,158,11,.14);--warn-line:rgba(251,191,36,.36);
+      --bad:#fda4af;--bad-accent:#f87171;--bad-soft:rgba(239,68,68,.14);--bad-line:rgba(248,113,113,.38);
+      --shadow-card:0 1px 2px rgba(0,0,0,.38),0 14px 32px -10px rgba(0,0,0,.48);
+      --shadow-toast:0 12px 32px -6px rgba(0,0,0,.68),0 0 0 1px rgba(148,163,184,.22);
+    }
+    @supports (color: oklch(0.76 0.13 205)){
+      :root{
+        --bg:oklch(0.148 0.022 258);
+        --card:oklch(0.196 0.026 256);
+        --card-hover:oklch(0.222 0.028 256);
+        --well:oklch(0.132 0.020 258);
+        --fg:oklch(0.968 0.008 248);
+        --fg-soft:oklch(0.865 0.016 250);
+        --mut:oklch(0.715 0.024 252);
+        --acc:oklch(0.76 0.13 205);
+        --acc-hover:oklch(0.81 0.135 203);
+        --acc-ink:oklch(0.14 0.025 245);
+        --ok:oklch(0.77 0.145 162);
+        --warn:oklch(0.82 0.145 84);
+        --bad:oklch(0.80 0.115 14);
+        --bad-accent:oklch(0.70 0.18 22);
+      }
+    }
+    *,*::before,*::after{box-sizing:border-box}
+    html,body{margin:0;padding:0;overflow-x:clip}
+    body{
+      min-height:100vh;
+      background:var(--bg);
+      background-image:radial-gradient(ellipse 80% 420px at 50% -140px,rgba(34,211,238,.08),transparent 72%);
+      color:var(--fg);
+      font:400 14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif;
+      -webkit-font-smoothing:antialiased;
+      text-rendering:optimizeLegibility;
+    }
+    .wrap{
+      max-width:960px;
+      margin:0 auto;
+      padding:max(var(--s6),env(safe-area-inset-top)) max(var(--s5),env(safe-area-inset-right)) max(var(--s7),env(safe-area-inset-bottom)) max(var(--s5),env(safe-area-inset-left));
+    }
+    .ico{width:16px;height:16px;flex:none;display:inline-block}
+    .ico-xs{width:14px;height:14px;flex:none;display:inline-block}
+    .ico-lg{width:20px;height:20px;flex:none;display:inline-block}
+    .num{font-variant-numeric:tabular-nums}
+    .hdr{margin-bottom:var(--s5)}
+    .hdr-meta{display:flex;align-items:center;justify-content:space-between;gap:var(--s3);flex-wrap:wrap}
+    .brand-lockup{display:flex;align-items:center;gap:var(--s3);min-width:0}
+    .brand-mark{
+      width:40px;height:40px;flex:none;
+      display:grid;place-items:center;
+      border-radius:var(--r-inner);
+      background:linear-gradient(155deg,rgba(34,211,238,.18),rgba(16,185,129,.08));
+      border:1px solid var(--acc-line);
+      color:var(--acc);
+      box-shadow:inset 0 1px 0 rgba(255,255,255,.14),0 4px 14px -4px rgba(34,211,238,.25);
+    }
+    .brand-text{min-width:0}
+    .brand{font-size:11px;font-weight:700;letter-spacing:.1em;text-transform:uppercase;color:var(--acc);line-height:1.3}
+    .brand-host{font:500 12px/1.35 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;color:var(--mut);overflow-wrap:anywhere}
+    h1{
+      margin:var(--s4) 0 var(--s2);
+      font-size:clamp(1.4rem,2.4vw,1.85rem);
+      line-height:1.2;
+      font-weight:700;
+      letter-spacing:-0.024em;
+      text-wrap:balance;
+    }
+    h2{margin:0;font-size:16px;line-height:1.3;font-weight:600;letter-spacing:-0.018em;text-wrap:balance}
+    h3{margin:0;font-size:15px;line-height:1.3;font-weight:600;letter-spacing:-0.014em;text-wrap:balance}
+    p,.sub,.field-hint,.plan-summary,.status-desc,.empty-desc,.alert-desc{text-wrap:pretty}
+    .sub{color:var(--mut);margin:0;max-width:68ch;font-size:14.5px;line-height:1.6}
+    code{
+      font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+      font-size:.9em;
+      padding:2px 6px;
+      border-radius:6px;
+      background:rgba(148,163,184,.12);
+      border:1px solid rgba(148,163,184,.18);
+      color:var(--fg);
+    }
+    .code-chip{font-size:.82em;font-weight:600;color:var(--acc);background:var(--acc-soft);border-color:var(--acc-line);vertical-align:0.04em}
+    .card{
+      background:var(--card);
+      border:1px solid var(--line);
+      border-radius:var(--r-card);
+      padding:var(--s5);
+      margin-bottom:var(--s4);
+      box-shadow:inset 0 1px 0 rgba(255,255,255,.06),var(--shadow-card);
+    }
+    .sec-head,.billing-head{display:flex;align-items:flex-start;justify-content:space-between;gap:var(--s3);flex-wrap:wrap;margin-bottom:var(--s4)}
+    .sec-title{display:flex;align-items:center;gap:var(--s2);color:var(--fg)}
+    .sec-title .ico{color:var(--acc)}
+    .feed-tag{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--mut);padding:4px 10px;border-radius:var(--r-pill);background:var(--well);border:1px solid var(--line)}
+    .feed-tag .ico-xs{color:var(--acc)}
+    .scan-form{display:flex;flex-direction:column;gap:var(--s2)}
+    .field-label{display:inline-block;font-size:12.5px;font-weight:600;color:var(--fg-soft);letter-spacing:-0.006em}
+    .scan-controls{display:flex;flex-wrap:wrap;gap:var(--s2);align-items:stretch}
+    .input-wrap{position:relative;flex:1 1 260px;min-width:0;display:flex;align-items:center}
+    .input-ico{position:absolute;left:12px;color:var(--mut);pointer-events:none}
+    input{
+      width:100%;min-width:0;min-height:44px;
+      padding:10px 12px 10px 38px;
+      background:var(--well);
+      color:var(--fg);
+      border:1px solid var(--line-strong);
+      border-radius:var(--r-ctrl);
+      font:500 13.5px/1.35 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+      transition:border-color .15s ease,box-shadow .15s ease;
+    }
+    input::placeholder{color:var(--mut);opacity:.72}
+    input:hover{border-color:rgba(148,163,184,.44)}
+    .field-hint{margin:0;font-size:12.5px;color:var(--mut);line-height:1.5}
+    button,a.btn{
+      display:inline-flex;align-items:center;justify-content:center;gap:var(--s2);
+      min-height:44px;padding:0 var(--s4);
+      border-radius:var(--r-ctrl);
+      font:600 13.5px/1.2 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,sans-serif;
+      letter-spacing:-0.008em;
+      cursor:pointer;text-decoration:none;white-space:nowrap;
+      transition:background-color .15s ease,border-color .15s ease,color .15s ease,transform .12s ease,box-shadow .15s ease;
+    }
+    .btn-primary{
+      background:var(--acc);color:var(--acc-ink);
+      border:1px solid transparent;
+      box-shadow:inset 0 1px 0 rgba(255,255,255,.38),0 1px 2px rgba(0,0,0,.35);
+    }
+    .btn-primary:hover:not(:disabled){
+      background:var(--acc-hover);
+      box-shadow:inset 0 1px 0 rgba(255,255,255,.45),0 6px 18px -4px rgba(34,211,238,.36);
+    }
+    .btn-sec{
+      background:rgba(15,23,42,.82);color:var(--fg);
+      border:1px solid var(--line-strong);
+      box-shadow:inset 0 1px 0 rgba(255,255,255,.05);
+    }
+    .btn-sec:hover:not(:disabled){background:var(--card-hover);border-color:rgba(148,163,184,.46)}
+    .btn-sm{min-height:36px;padding:0 var(--s3);font-size:12.5px}
+    .btn-full{width:100%}
+    button:disabled{opacity:.72;cursor:wait}
+    button:not(:disabled):active,a.btn:active{transform:scale(.985)}
+    :is(input,button,a.btn,.foot a,.alert-link,.notice-link):focus-visible{outline:2px solid var(--acc);outline-offset:2px}
+    .inline-notice{
+      display:flex;align-items:center;gap:var(--s2);
+      margin-top:var(--s3);padding:10px var(--s3);
+      border-radius:var(--r-inner);
+      background:var(--acc-soft);border:1px solid var(--acc-line);
+      font-size:12.5px;color:var(--fg-soft);
+    }
+    .inline-notice:empty{display:none}
+    .inline-notice .ico-xs{color:var(--acc)}
+    .notice-link{color:var(--acc);font-weight:600;text-decoration:underline;text-underline-offset:2px}
+    .results{margin-top:var(--s4);min-width:0}
+    .empty-state{
+      display:flex;align-items:flex-start;gap:var(--s4);
+      padding:var(--s5);
+      background:var(--well);
+      border:1px dashed var(--line-strong);
+      border-radius:var(--r-inner);
+    }
+    .empty-ico{
+      width:40px;height:40px;flex:none;
+      display:grid;place-items:center;
+      border-radius:var(--r-inner);
+      background:var(--acc-soft);border:1px solid var(--acc-line);
+      color:var(--acc);
+    }
+    .empty-title{margin:0 0 var(--s1);font-size:14.5px;font-weight:600;color:var(--fg)}
+    .empty-desc{margin:0;font-size:13px;color:var(--mut);line-height:1.55}
+    .kpi{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:var(--s3);margin:0 0 var(--s4)}
+    .k{
+      background:var(--well);
+      border:1px solid var(--line);
+      border-radius:var(--r-inner);
+      padding:var(--s4);
+      display:flex;flex-direction:column;gap:var(--s2);
+      min-width:0;
+      box-shadow:inset 0 1px 0 rgba(255,255,255,.04);
+    }
+    .k-head{display:flex;align-items:center;gap:6px;font-size:12px;font-weight:500;color:var(--mut)}
+    .k-val{
+      font-size:24px;line-height:1.1;font-weight:700;letter-spacing:-0.025em;
+      font-variant-numeric:tabular-nums;color:var(--fg);
+    }
+    .k-val small{font-size:13px;font-weight:500;color:var(--mut);margin-left:2px}
+    .k-val.acc{color:var(--acc)} .k-val.ok{color:var(--ok)} .k-val.warn{color:var(--warn)} .k-val.bad{color:var(--bad)}
+    .k-sub{display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--mut);font-variant-numeric:tabular-nums;min-width:0}
+    .k-sub.ok{color:var(--ok)} .k-sub.warn{color:var(--warn)} .k-sub.bad{color:var(--bad)}
+    .meter{height:4px;border-radius:var(--r-pill);background:rgba(148,163,184,.16);overflow:hidden;margin-top:2px}
+    .meter-fill{display:block;height:100%;border-radius:var(--r-pill)}
+    .meter-fill.ok{background:var(--ok)} .meter-fill.acc{background:var(--acc)} .meter-fill.warn{background:var(--warn)}
+    .status-card{
+      display:flex;align-items:flex-start;gap:var(--s3);
+      padding:var(--s4);
+      border-radius:var(--r-inner);
+      border:1px solid var(--line);
+      margin-bottom:var(--s4);
+      font-variant-numeric:tabular-nums;
+    }
+    .status-card.ok{background:var(--ok-soft);border-color:var(--ok-line)}
+    .status-card.ok .status-ico{color:var(--ok)}
+    .status-card.bad{background:var(--bad-soft);border-color:var(--bad-line)}
+    .status-card.bad .status-ico{color:var(--bad-accent)}
+    .status-ico{margin-top:1px;flex:none;display:inline-flex}
+    .status-card strong{display:block;font-size:14px;font-weight:600;color:var(--fg);margin-bottom:2px}
+    .status-desc{margin:0;font-size:13px;color:var(--fg-soft);line-height:1.5}
+    .recall-panel{
+      background:rgba(38,13,22,.82);
+      border:1px solid var(--bad-line);
+      border-radius:var(--r-inner);
+      padding:var(--s4);
+      margin-bottom:var(--s4);
+    }
+    .recall-head{display:flex;align-items:center;gap:var(--s2);flex-wrap:wrap;margin-bottom:var(--s3);color:var(--bad)}
+    .recall-head strong{font-size:14px;color:var(--fg)}
+    .recall-sub{margin-left:auto;font-size:12px;color:var(--mut)}
+    .recall-list{display:flex;flex-direction:column;gap:var(--s2)}
+    .alert{
+      display:flex;align-items:flex-start;gap:var(--s3);
+      background:var(--well);
+      border:1px solid var(--bad-line);
+      border-radius:var(--r-inner);
+      padding:var(--s3) var(--s4);
+      font-size:13px;
+    }
+    .alert-ico{color:var(--bad-accent);margin-top:2px;flex:none;display:inline-flex}
+    .alert-body{min-width:0;flex:1}
+    .alert-top{display:flex;align-items:center;gap:var(--s2);flex-wrap:wrap;margin-bottom:4px}
+    .alert-top strong{font-size:13.5px;color:var(--fg);overflow-wrap:anywhere}
+    .alert-desc{margin:0 0 6px;font-size:12.5px;color:var(--fg-soft)}
+    .alert-meta{display:flex;align-items:center;gap:var(--s3);flex-wrap:wrap;font-size:12px;color:var(--mut);font-variant-numeric:tabular-nums}
+    .alert-link{display:inline-flex;align-items:center;gap:4px;color:var(--acc);font-weight:600;text-decoration:none}
+    .alert-link:hover{text-decoration:underline;text-underline-offset:2px}
+    .code-panel{
+      background:var(--well);
+      border:1px solid var(--line);
+      border-radius:var(--r-inner);
+      overflow:hidden;
+      min-width:0;
+    }
+    .code-head{
+      display:flex;align-items:center;justify-content:space-between;gap:var(--s3);flex-wrap:wrap;
+      padding:var(--s3) var(--s4);
+      background:rgba(15,23,42,.55);
+      border-bottom:1px solid var(--line);
+    }
+    .code-title{display:flex;align-items:center;gap:var(--s2);flex-wrap:wrap;min-width:0}
+    .code-title .ico{color:var(--acc)}
+    .code-actions{display:flex;align-items:center;gap:var(--s2);flex-wrap:wrap}
+    .code-well{
+      margin:0;padding:var(--s4);
+      background:var(--well);
+      overflow:auto;max-height:320px;max-width:100%;
+      font:12.5px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+      color:#bae6fd;
+      tab-size:2;
+    }
+    .pill{
+      display:inline-flex;align-items:center;gap:5px;
+      max-width:100%;
+      padding:3px 10px;border-radius:var(--r-pill);
+      font-size:11.5px;font-weight:600;line-height:1.3;
+      background:rgba(148,163,184,.12);color:var(--fg-soft);
+      border:1px solid var(--line);
+      font-variant-numeric:tabular-nums;
+      overflow-wrap:anywhere;
+    }
+    .pill.live{background:var(--ok-soft);color:var(--ok);border-color:var(--ok-line)}
+    .pill.accent{background:var(--acc-soft);color:var(--acc);border-color:var(--acc-line)}
+    .pill.danger{background:var(--bad-soft);color:var(--bad);border-color:var(--bad-line)}
+    .plan-summary{margin:6px 0 0;font-size:13px;color:var(--mut);display:flex;align-items:center;gap:var(--s2);flex-wrap:wrap;font-variant-numeric:tabular-nums}
+    .plan-note{color:var(--mut)}
+    .plans{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--s4)}
+    .plan{
+      background:var(--well);
+      border:1px solid var(--line);
+      border-radius:var(--r-inner);
+      padding:var(--s5);
+      display:flex;flex-direction:column;justify-content:space-between;gap:var(--s4);
+      min-width:0;
+      box-shadow:inset 0 1px 0 rgba(255,255,255,.04);
+      transition:border-color .15s ease,box-shadow .15s ease;
+    }
+    .plan.active{
+      border-color:var(--ok-line);
+      box-shadow:inset 0 1px 0 rgba(52,211,153,.24),0 0 0 1px rgba(16,185,129,.22);
+    }
+    .plan-top{display:flex;align-items:center;justify-content:space-between;gap:var(--s2);margin-bottom:var(--s2)}
+    .price{display:flex;align-items:baseline;gap:6px;margin:var(--s2) 0 var(--s3);font-variant-numeric:tabular-nums}
+    .price-amt{font-size:28px;line-height:1.1;font-weight:700;letter-spacing:-0.03em;color:var(--fg);font-variant-numeric:tabular-nums}
+    .price-unit{font-size:13px;color:var(--mut);font-weight:500}
+    .feat-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:var(--s2)}
+    .feat-list li{display:flex;align-items:flex-start;gap:var(--s2);font-size:13px;color:var(--fg-soft);line-height:1.45}
+    .feat-list .ico-xs{margin-top:3px;color:var(--ok)}
+    .plan-pro .feat-list .ico-xs{color:var(--acc)}
+    .foot{
+      margin-top:var(--s5);padding-top:var(--s4);
+      border-top:1px solid var(--line);
+      font-size:12.5px;color:var(--mut);
+      display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:var(--s3);
+    }
+    .foot-note{display:inline-flex;align-items:center;gap:6px}
+    .foot-links{display:flex;align-items:center;gap:var(--s4);flex-wrap:wrap}
+    .foot a{color:var(--fg-soft);text-decoration:none;border-radius:4px}
+    .foot a:hover{color:var(--acc)}
+    @keyframes shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
+    @keyframes spin{to{transform:rotate(360deg)}}
+    .skel{
+      border-radius:6px;
+      background:linear-gradient(90deg,rgba(148,163,184,.08) 25%,rgba(148,163,184,.2) 50%,rgba(148,163,184,.08) 75%);
+      background-size:200% 100%;
+      animation:shimmer 1.4s ease-in-out infinite;
+    }
+    .skel-card{gap:var(--s3)}
+    .skel-sm{height:12px;width:62%}
+    .skel-lg{height:26px;width:48%}
+    .skel-bar{height:6px;width:82%}
+    .skel-banner{height:56px;width:100%;border-radius:var(--r-inner);margin-bottom:var(--s4)}
+    .skel-code{height:148px;width:100%;border-radius:var(--r-inner)}
+    .spin{animation:spin .85s linear infinite}
+    .toast{
+      position:fixed;
+      right:max(var(--s5),env(safe-area-inset-right));
+      bottom:max(var(--s5),env(safe-area-inset-bottom));
+      z-index:50;
+      display:flex;align-items:center;gap:var(--s2);
+      max-width:min(380px,calc(100vw - 32px));
+      padding:12px var(--s4);
+      border-radius:var(--r-inner);
+      background:#0f1b2e;color:var(--fg);
+      border:1px solid var(--line-strong);
+      box-shadow:var(--shadow-toast);
+      font-size:13px;font-weight:500;
+      opacity:0;transform:translateY(10px);pointer-events:none;
+      transition:opacity .18s ease,transform .18s ease;
+    }
+    .toast.show{opacity:1;transform:translateY(0);pointer-events:auto}
+    .toast.ok{border-color:var(--ok-line)} .toast.ok .ico{color:var(--ok)}
+    .toast.error{border-color:var(--bad-line);background:#220d16} .toast.error .ico{color:var(--bad-accent)}
+    .toast.info{border-color:var(--acc-line)} .toast.info .ico{color:var(--acc)}
+    @media (max-width: 720px){
+      .plans{grid-template-columns:1fr}
+    }
+    @media (max-width: 560px){
+      .wrap{padding:max(var(--s5),env(safe-area-inset-top)) max(var(--s4),env(safe-area-inset-right)) max(var(--s6),env(safe-area-inset-bottom)) max(var(--s4),env(safe-area-inset-left))}
+      .card{padding:var(--s4)}
+      .hdr-meta,.sec-head,.billing-head,.code-head{flex-direction:column;align-items:flex-start}
+      .scan-controls{flex-direction:column;align-items:stretch}
+      .input-wrap{flex:none;width:100%}
+      .scan-controls button,.scan-controls a.btn,.billing-head a.btn{width:100%;white-space:normal;text-align:center;padding:10px var(--s3)}
+      .kpi{grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--s2)}
+      .k{padding:var(--s3)}
+      .k-val{font-size:21px}
+      .code-actions{width:100%;display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+      .btn-sm{min-height:44px;width:100%;padding:0 var(--s2)}
+      .empty-state{flex-direction:column;padding:var(--s4);gap:var(--s3)}
+      .plan{padding:var(--s4)}
+      .foot{flex-direction:column;align-items:flex-start;gap:var(--s2)}
+      .toast{left:max(var(--s4),env(safe-area-inset-left));right:max(var(--s4),env(safe-area-inset-right));bottom:max(var(--s4),env(safe-area-inset-bottom));max-width:none}
+    }
+    @media (prefers-reduced-motion: reduce){
+      *,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important}
+      .skel{animation:none;background:rgba(148,163,184,.12)}
+      .spin{animation:none}
+      button:not(:disabled):active,a.btn:active{transform:none}
+    }
   </style>
 </head>
 <body>
 <div class="wrap">
-  <div class="brand">ULTRATHINK LABS · SHOPIFY PARTNER APP · APP.EUROCOMPLIANCESTUDIO.COM</div>
-  <h1>GEO <code>/llms.txt</code> &amp; EU GPSR / US CPSC Recall Shield</h1>
-  <p class="sub">Boost ChatGPT &amp; Perplexity shopping visibility and screen your catalog barcodes against live FR RappelConso GTIN &amp; US CPSC recalls. Free Starter ($0/mo up to 25 SKUs) · Pro Plan $14/mo (7-day free trial).</p>
-
-  <div class="card">
-    <div class="row">
-      <input id="shop" value="${defaultShop}" placeholder="your-store.myshopify.com" />
-      <button onclick="runScan()">Scan Catalog &amp; Generate /llms.txt</button>
-      <a id="upgradeTopBtn" class="btn sec" href="${safePricingHref}" target="_top" onclick="openManagedPricing(event)">Upgrade Pro ($14/mo · 7-Day Trial)</a>
-    </div>
-    <div id="authStatus" style="margin-top:8px;font-size:12px;color:var(--mut)"></div>
-    <div id="billingMsg" style="margin-top:6px;font-size:12px;color:#38bdf8"></div>
-    <div id="out" style="margin-top:14px;color:var(--mut)">Click Scan to audit AI-Shopping GEO readiness and screen SKUs against live EU &amp; US safety recalls.</div>
-  </div>
-
-  <div class="card" id="billingCard">
-    <div class="row" style="justify-content:space-between">
-      <div>
-        <strong style="font-size:15px">Pricing &amp; Plan Management (Shopify Managed Pricing)</strong>
-        <div id="planSummary" style="font-size:12px;color:var(--mut)">Current Plan: <span class="pill live" id="planPill">Free Starter ($0/mo)</span> — Upgrade, downgrade, or resubscribe anytime directly through Shopify Billing.</div>
-      </div>
-      <a id="managePlansLink" class="btn sec" href="${safePricingHref}" target="_top" onclick="openManagedPricing(event)">Manage / Change Plan in Shopify</a>
-    </div>
-    <div class="plans">
-      <div class="plan active" id="cardFree">
-        <div>
-          <div class="row" style="justify-content:space-between"><h3>Free Starter</h3><span class="pill live" id="freeBadge">Active</span></div>
-          <div class="price">$0 / month</div>
-          <div style="font-size:12px;color:var(--mut)">Up to 25 SKUs · AI-Shopping GEO score · <code>/llms.txt</code> generator · Live FR RappelConso &amp; US CPSC recall screen.</div>
+  <header class="hdr">
+    <div class="hdr-meta">
+      <div class="brand-lockup">
+        <div class="brand-mark">${uiIcon('shield', 'ico-lg')}</div>
+        <div class="brand-text">
+          <div class="brand">Ultrathink Labs · Shopify Partner App</div>
+          <div class="brand-host">app.eurocompliancestudio.com</div>
         </div>
-        <a id="btnChooseFree" class="btn sec" href="${safePricingHref}" target="_top" onclick="openManagedPricing(event)">Switch / Downgrade to Free</a>
       </div>
-      <div class="plan" id="cardPro">
-        <div>
-          <div class="row" style="justify-content:space-between"><h3>Pro Plan</h3><span class="pill" id="proBadge">7-Day Free Trial</span></div>
-          <div class="price">$14 / month</div>
-          <div style="font-size:12px;color:var(--mut)">Unlimited catalog SKUs · Full GTIN/EAN barcode recall shield · Automated AI shopping &amp; EU GPSR compliance checks.</div>
-        </div>
-        <a id="btnChoosePro" class="btn" href="${safePricingHref}" target="_top" onclick="openManagedPricing(event)">Upgrade Pro ($14/mo · 7-Day Trial)</a>
-      </div>
+      <div id="authStatus" class="pill">${uiIcon('radar', 'ico-xs')}<span>Embedded session · Standby</span></div>
     </div>
-  </div>
+    <h1>GEO <code class="code-chip">/llms.txt</code> &amp; EU GPSR / US CPSC Recall Shield</h1>
+    <p class="sub">Improve ChatGPT &amp; Perplexity shopping visibility and screen your catalog barcodes against live FR RappelConso GTIN &amp; US CPSC safety recalls.</p>
+  </header>
 
-  <div class="foot">
-    <span>Zero customer PII stored · Stateless GDPR compliant</span>
-    <span><a href="https://eurocompliancestudio.com/privacy" target="_blank" rel="noopener">Privacy Policy</a> · <a href="https://eurocompliancestudio.com/terms" target="_blank" rel="noopener">Terms</a> · <a href="https://eurocompliancestudio.com/studio" target="_blank" rel="noopener">EuroCompliance Studio</a></span>
-  </div>
+  <main>
+    <section class="card" aria-labelledby="scanHeading">
+      <div class="sec-head">
+        <div class="sec-title">${uiIcon('scan')}<h2 id="scanHeading">Catalog Audit &amp; <code>/llms.txt</code> Builder</h2></div>
+        <span class="feed-tag">${uiIcon('shield', 'ico-xs')}<span>Live FR RappelConso · US CPSC</span></span>
+      </div>
+      <form id="scanForm" class="scan-form" onsubmit="handleScanSubmit(event)" novalidate>
+        <label for="shop" class="field-label">Shopify store domain</label>
+        <div class="scan-controls">
+          <div class="input-wrap">
+            ${uiIcon('globe', 'ico input-ico')}
+            <input id="shop" name="shop" type="text" inputmode="url" autocomplete="off" spellcheck="false" value="${safeDefaultShop}" placeholder="your-store.myshopify.com" aria-describedby="shopHint" />
+          </div>
+          <button type="submit" id="scanBtn" class="btn-primary">${uiIcon('scan')}<span>Scan catalog &amp; build /llms.txt</span></button>
+          <a id="upgradeTopBtn" class="btn btn-sec" href="${safePricingHref}" target="_top" onclick="openManagedPricing(event)">${uiIcon('spark')}<span>Upgrade to Pro · $14/mo</span></a>
+        </div>
+        <p id="shopHint" class="field-hint">Enter a <code>.myshopify.com</code> handle or public Shopify storefront domain. Authenticated Admin sessions automatically scan private GTIN/EAN barcodes.</p>
+      </form>
+      <div id="billingMsg" class="inline-notice" role="status" aria-live="polite"></div>
+      <div id="out" class="results" aria-live="polite">
+        <div class="empty-state">
+          <div class="empty-ico">${uiIcon('shield', 'ico-lg')}</div>
+          <div>
+            <p class="empty-title">Ready to audit your catalog</p>
+            <p class="empty-desc">Run a scan to calculate your AI-shopping GEO score, build a ready-to-deploy <code>/llms.txt</code> index, and screen SKUs against live EU &amp; US safety recalls.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="card" id="billingCard" aria-labelledby="billingHeading">
+      <div class="billing-head">
+        <div>
+          <div class="sec-title">${uiIcon('spark')}<h2 id="billingHeading">Pricing &amp; plan management</h2></div>
+          <p id="planSummary" class="plan-summary"><span>Current plan:</span> <span class="pill live" id="planPill">${uiIcon('checkCircle', 'ico-xs')}<span>Free Starter ($0/mo)</span></span> <span class="plan-note">Managed directly through Shopify Billing.</span></p>
+        </div>
+        <a id="managePlansLink" class="btn btn-sec" href="${safePricingHref}" target="_top" onclick="openManagedPricing(event)">${uiIcon('external')}<span>Manage plan in Shopify</span></a>
+      </div>
+      <div class="plans">
+        <div class="plan active" id="cardFree">
+          <div>
+            <div class="plan-top"><h3>Free Starter</h3><span class="pill live" id="freeBadge">${uiIcon('checkCircle', 'ico-xs')}<span>Active</span></span></div>
+            <div class="price"><span class="price-amt">$0</span><span class="price-unit">/ month</span></div>
+            <ul class="feat-list">
+              <li>${uiIcon('check', 'ico-xs')}<span>Up to <strong class="num">25</strong> catalog SKUs per scan</span></li>
+              <li>${uiIcon('check', 'ico-xs')}<span>AI-shopping GEO score &amp; <code>/llms.txt</code> generator</span></li>
+              <li>${uiIcon('check', 'ico-xs')}<span>Live FR RappelConso &amp; US CPSC recall screening</span></li>
+            </ul>
+          </div>
+          <a id="btnChooseFree" class="btn btn-sec btn-full" href="${safePricingHref}" target="_top" onclick="openManagedPricing(event)">${uiIcon('external')}<span>Switch / Downgrade to Free</span></a>
+        </div>
+        <div class="plan plan-pro" id="cardPro">
+          <div>
+            <div class="plan-top"><h3>Pro Plan</h3><span class="pill accent" id="proBadge">${uiIcon('spark', 'ico-xs')}<span>7-day free trial</span></span></div>
+            <div class="price"><span class="price-amt">$14</span><span class="price-unit">/ month</span></div>
+            <ul class="feat-list">
+              <li>${uiIcon('check', 'ico-xs')}<span>Unlimited catalog SKUs &amp; Admin GraphQL sync</span></li>
+              <li>${uiIcon('check', 'ico-xs')}<span>Full GTIN/EAN barcode recall shield coverage</span></li>
+              <li>${uiIcon('check', 'ico-xs')}<span>Automated AI-shopping &amp; EU GPSR compliance checks</span></li>
+            </ul>
+          </div>
+          <a id="btnChoosePro" class="btn btn-primary btn-full" href="${safePricingHref}" target="_top" onclick="openManagedPricing(event)">${uiIcon('spark')}<span>Upgrade to Pro · $14/mo</span></a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <span class="foot-note">${uiIcon('lock', 'ico-xs')}<span>Zero customer PII stored · Stateless GDPR compliant</span></span>
+    <nav class="foot-links" aria-label="Legal and resources">
+      <a href="https://eurocompliancestudio.com/privacy" target="_blank" rel="noopener noreferrer">Privacy Policy</a>
+      <a href="https://eurocompliancestudio.com/terms" target="_blank" rel="noopener noreferrer">Terms</a>
+      <a href="https://eurocompliancestudio.com/studio" target="_blank" rel="noopener noreferrer">EuroCompliance Studio</a>
+    </nav>
+  </footer>
 </div>
+<div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true"></div>
 <script>
 const $ = (id) => document.getElementById(id);
 const APP_HANDLE = ${safeInlineJson(safeAppHandle)};
+const ICONS = ${safeInlineJson(UI_ICON_PATHS)};
 let lastLlms = '';
 let authenticatedShop = '';
 let managedPricingUrl = ${safeInlineJson(pricingUrl)};
+let isScanning = false;
+let toastTimer = 0;
 function esc(v){return String(v??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
+function ico(name, cls){return '<svg class="' + (cls || 'ico') + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (ICONS[name] || '') + '</svg>';}
+function showToast(message, tone){
+  const el = $('toast');
+  if(!el) return;
+  const kind = tone === 'ok' || tone === 'error' ? tone : 'info';
+  const iconName = kind === 'ok' ? 'checkCircle' : (kind === 'error' ? 'alertTriangle' : 'info');
+  el.className = 'toast ' + kind;
+  el.innerHTML = ico(iconName) + '<span>' + esc(message) + '</span>';
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 3200);
+}
 function derivePricingUrl(shop){
   const s = String(shop||'').trim().toLowerCase();
   if(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.myshopify\\.com$/.test(s)){
@@ -328,7 +762,8 @@ function openManagedPricing(ev){
   const target = derivePricingUrl(authenticatedShop || ($('shop')||{}).value || '');
   syncPricingLinks(target);
   const msg = $('billingMsg');
-  if(msg) msg.innerHTML = 'Opening Shopify Managed Pricing plan picker... <a href="' + esc(target) + '" target="_top" style="color:#38bdf8;text-decoration:underline">Continue to Shopify Plans &rarr;</a>';
+  if(msg) msg.innerHTML = ico('external', 'ico-xs') + '<span>Opening Shopify Managed Pricing plan picker… <a class="notice-link" href="' + esc(target) + '" target="_top">Continue to Shopify Plans &rarr;</a></span>';
+  showToast('Opening Shopify Managed Pricing…', 'info');
   try{ if(window.open(target, '_top')) return; }catch{}
   try{ (window.top || window).location.href = target; }catch{ window.open(target, '_blank', 'noopener'); }
 }
@@ -355,43 +790,161 @@ async function refreshBillingStatus(){
     if(d.authenticated && d.shop) applySessionShop(d.shop);
     if(d.managed_pricing_url) syncPricingLinks(d.managed_pricing_url);
     const pro = Boolean(d.is_pro);
-    if($('planPill')) $('planPill').textContent = d.current_plan || (pro ? 'Pro Plan ($14.00/mo · Active)' : 'Free Starter ($0/mo)');
+    const planLabel = d.current_plan || (pro ? 'Pro Plan ($14.00/mo · Active)' : 'Free Starter ($0/mo)');
+    if($('planPill')) $('planPill').innerHTML = ico(pro ? 'spark' : 'checkCircle', 'ico-xs') + '<span>' + esc(planLabel) + '</span>';
     if($('cardFree')) $('cardFree').classList.toggle('active', !pro);
     if($('cardPro')) $('cardPro').classList.toggle('active', pro);
-    if($('freeBadge')){ $('freeBadge').textContent = pro ? 'Downgrade Option' : 'Active'; $('freeBadge').className = pro ? 'pill' : 'pill live'; }
-    if($('proBadge')){ $('proBadge').textContent = pro ? 'Active Plan' : '7-Day Free Trial'; $('proBadge').className = pro ? 'pill live' : 'pill'; }
-    if($('upgradeTopBtn')) $('upgradeTopBtn').textContent = pro ? 'Manage / Change Plan (Pro Active)' : 'Upgrade Pro ($14/mo · 7-Day Trial)';
-    if($('btnChoosePro')) $('btnChoosePro').textContent = pro ? 'Manage Active Pro Plan' : 'Upgrade Pro ($14/mo · 7-Day Trial)';
-    if($('btnChooseFree')) $('btnChooseFree').textContent = pro ? 'Downgrade to Free Starter ($0/mo)' : 'Manage / Confirm Free Starter';
+    if($('freeBadge')){
+      $('freeBadge').innerHTML = ico(pro ? 'info' : 'checkCircle', 'ico-xs') + '<span>' + (pro ? 'Downgrade option' : 'Active') + '</span>';
+      $('freeBadge').className = pro ? 'pill' : 'pill live';
+    }
+    if($('proBadge')){
+      $('proBadge').innerHTML = ico(pro ? 'checkCircle' : 'spark', 'ico-xs') + '<span>' + (pro ? 'Active plan' : '7-day free trial') + '</span>';
+      $('proBadge').className = pro ? 'pill live' : 'pill accent';
+    }
+    if($('upgradeTopBtn')) $('upgradeTopBtn').innerHTML = ico(pro ? 'external' : 'spark') + '<span>' + (pro ? 'Manage Pro plan' : 'Upgrade to Pro · $14/mo') + '</span>';
+    if($('btnChoosePro')) $('btnChoosePro').innerHTML = ico(pro ? 'external' : 'spark') + '<span>' + (pro ? 'Manage active Pro plan' : 'Upgrade to Pro · $14/mo') + '</span>';
+    if($('btnChooseFree')) $('btnChooseFree').innerHTML = ico('external') + '<span>' + (pro ? 'Downgrade to Free · $0/mo' : 'Switch / Downgrade to Free') + '</span>';
   }catch{}
 }
-async function runScan(){
-  const shop = $('shop').value.trim();
-  const out = $('out');
-  out.textContent = 'Scanning live Shopify catalog + FR RappelConso & US CPSC safety recall feeds...';
-  const headers = await authHeaders();
-  const r = await fetch('/api/scan?shop=' + encodeURIComponent(shop), { headers });
-  const d = await r.json();
-  if(!r.ok){ out.textContent = d.error || 'Scan failed'; return; }
-  lastLlms = d.generated_llms_txt || '';
-  const alertsHtml = (d.recall_alerts||[]).length
-    ? (d.recall_alerts||[]).map(a=>'<div class="alert"><strong>'+esc(a.product_title)+'</strong> — '+esc(a.match_reason)+' ('+esc(a.recall_source)+' '+esc(a.recall_reference)+')</div>').join('')
-    : '<p class="good">Zero active GTIN or brand safety recall matches across '+Number(d.global_recalls_checked)+' live EU/US recalls.</p>';
-  out.innerHTML = \`
-    <div class="kpi">
-      <div class="k"><b>\${Number(d.ai_shopping_geo_score)}/100</b><span>AI Shopping GEO</span></div>
-      <div class="k"><b>\${Number(d.products_scanned)}</b><span>SKUs Scanned</span></div>
-      <div class="k"><b class="\${d.has_llms_txt?'good':'bad'}">\${d.has_llms_txt?'LIVE':'MISSING'}</b><span>/llms.txt</span></div>
-      <div class="k"><b class="\${d.recall_alerts_count?'bad':'good'}">\${Number(d.recall_alerts_count)}</b><span>Recall Alerts</span></div>
-    </div>
-    \${alertsHtml}
-    <div class="row" style="margin:10px 0 6px;justify-content:space-between">
-      <strong>Ready-to-Deploy Store /llms.txt (\${esc(d.catalog_source)})</strong>
-      <div class="row"><button class="sec" onclick="copyLlms()">Copy /llms.txt</button><button class="sec" onclick="downloadLlms()">Download llms.txt</button></div>
-    </div>
-    <pre>\${esc(lastLlms)}</pre>\`;
+function setScanBusy(busy){
+  isScanning = busy;
+  const btn = $('scanBtn');
+  if(!btn) return;
+  btn.disabled = busy;
+  btn.setAttribute('aria-busy', busy ? 'true' : 'false');
+  btn.innerHTML = busy
+    ? ico('spinner', 'ico spin') + '<span>Scanning catalog…</span>'
+    : ico('scan') + '<span>Scan catalog &amp; build /llms.txt</span>';
 }
-function copyLlms(){ if(lastLlms && navigator.clipboard) navigator.clipboard.writeText(lastLlms); }
+function renderScanSkeleton(){
+  const box = '<div class="k skel-card"><div class="skel skel-sm"></div><div class="skel skel-lg"></div><div class="skel skel-bar"></div></div>';
+  return '<div class="skel-wrap" aria-label="Scanning catalog"><div class="kpi">' + box + box + box + box + '</div><div class="skel skel-banner"></div><div class="skel skel-code"></div></div>';
+}
+function formatCatalogSource(src){
+  const labels = {
+    shopify_admin_graphql: 'Admin GraphQL',
+    products_json: 'Storefront JSON',
+    sitemap_products_xml: 'Product Sitemap',
+    none: 'No public catalog',
+  };
+  return labels[src] || String(src || 'Storefront');
+}
+function safeHttpUrl(raw){
+  const s = String(raw || '').trim();
+  return /^https?:\\/\\//i.test(s) ? s : '';
+}
+function handleScanSubmit(ev){
+  if(ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+  runScan();
+}
+async function runScan(){
+  if(isScanning) return;
+  const shop = (($('shop')||{}).value || '').trim();
+  const out = $('out');
+  if(!shop){
+    if(out) out.innerHTML = '<div class="status-card bad"><span class="status-ico">' + ico('alertTriangle') + '</span><div><strong>Enter a Shopify store domain</strong><p class="status-desc">Provide a <code>.myshopify.com</code> handle or public storefront URL before scanning.</p></div></div>';
+    showToast('Enter a store domain to scan', 'error');
+    return;
+  }
+  setScanBusy(true);
+  if(out){
+    out.setAttribute('aria-busy', 'true');
+    out.innerHTML = renderScanSkeleton();
+  }
+  try{
+    const headers = await authHeaders();
+    const r = await fetch('/api/scan?shop=' + encodeURIComponent(shop), { headers });
+    let d = null;
+    try{ d = await r.json(); }catch{}
+    if(!r.ok || !d){
+      const errMsg = (d && d.error) || ('Scan failed (' + r.status + ')');
+      if(out) out.innerHTML = '<div class="status-card bad"><span class="status-ico">' + ico('alertTriangle') + '</span><div><strong>Catalog scan failed</strong><p class="status-desc">' + esc(errMsg) + '</p></div></div>';
+      showToast(errMsg, 'error');
+      return;
+    }
+    lastLlms = d.generated_llms_txt || '';
+    const score = Math.max(0, Math.min(100, Number(d.ai_shopping_geo_score) || 0));
+    const skus = Number(d.products_scanned) || 0;
+    const checked = Number(d.global_recalls_checked) || 0;
+    const alerts = Array.isArray(d.recall_alerts) ? d.recall_alerts : [];
+    const alertCount = Number(d.recall_alerts_count) || alerts.length;
+    const hasLlms = Boolean(d.has_llms_txt);
+    const scoreTone = score >= 75 ? 'ok' : (score >= 50 ? 'acc' : 'warn');
+    const srcLabel = formatCatalogSource(d.catalog_source);
+    const recallsHtml = alerts.length
+      ? '<div class="recall-panel">'
+        + '<div class="recall-head">' + ico('shieldAlert') + '<strong><span class="num">' + alerts.length + '</span> Active Safety Recall Match' + (alerts.length === 1 ? '' : 'es') + '</strong><span class="recall-sub num">' + checked + ' EU/US notices checked</span></div>'
+        + '<div class="recall-list">' + alerts.map((a) => {
+          const noticeUrl = safeHttpUrl(a.official_url);
+          return '<div class="alert">'
+            + '<span class="alert-ico">' + ico('alertTriangle') + '</span>'
+            + '<div class="alert-body">'
+            + '<div class="alert-top"><strong>' + esc(a.product_title || 'Flagged SKU') + '</strong><span class="pill danger">' + esc(a.match_reason || 'Recall match') + '</span></div>'
+            + (a.recall_product ? '<p class="alert-desc">' + esc(a.recall_product) + '</p>' : '')
+            + '<div class="alert-meta"><span>' + esc(a.recall_source || 'Recall Feed') + ' · Ref ' + esc(a.recall_reference || 'N/A') + '</span>'
+            + (noticeUrl ? '<a class="alert-link" href="' + esc(noticeUrl) + '" target="_blank" rel="noopener noreferrer">Official notice ' + ico('external', 'ico-xs') + '</a>' : '')
+            + '</div></div></div>';
+        }).join('') + '</div></div>'
+      : '<div class="status-card ok"><span class="status-ico">' + ico('shield') + '</span><div><strong>Zero active safety recall matches</strong><p class="status-desc">Screened against <span class="num">' + checked + '</span> live FR RappelConso GTIN &amp; US CPSC recall records.</p></div></div>';
+    if(out){
+      out.innerHTML = ''
+        + '<div class="kpi">'
+        + '<div class="k"><div class="k-head">' + ico('gauge', 'ico-xs') + '<span>AI Shopping GEO</span></div><div class="k-val ' + scoreTone + '">' + score + '<small>/100</small></div><div class="meter" aria-hidden="true"><span class="meter-fill ' + scoreTone + '" style="width:' + score + '%"></span></div></div>'
+        + '<div class="k"><div class="k-head">' + ico('layers', 'ico-xs') + '<span>SKUs Scanned</span></div><div class="k-val acc">' + skus + '</div><div class="k-sub">' + esc(srcLabel) + '</div></div>'
+        + '<div class="k"><div class="k-head">' + ico('fileText', 'ico-xs') + '<span>/llms.txt</span></div><div class="k-val ' + (hasLlms ? 'ok' : 'warn') + '">' + (hasLlms ? 'Live' : 'Missing') + '</div><div class="k-sub ' + (hasLlms ? 'ok' : 'warn') + '">' + ico(hasLlms ? 'checkCircle' : 'alertTriangle', 'ico-xs') + '<span>' + (hasLlms ? 'Indexed' : 'Ready to deploy') + '</span></div></div>'
+        + '<div class="k"><div class="k-head">' + ico(alertCount ? 'shieldAlert' : 'shield', 'ico-xs') + '<span>Recall Alerts</span></div><div class="k-val ' + (alertCount ? 'bad' : 'ok') + '">' + alertCount + '</div><div class="k-sub ' + (alertCount ? 'bad' : 'ok') + '">' + ico(alertCount ? 'alertTriangle' : 'checkCircle', 'ico-xs') + '<span>' + (alertCount ? 'Review required' : 'Catalog clear') + '</span></div></div>'
+        + '</div>'
+        + recallsHtml
+        + '<div class="code-panel">'
+        + '<div class="code-head"><div class="code-title">' + ico('fileText') + '<h3>Ready-to-deploy <code>/llms.txt</code></h3><span class="pill code-meta">' + esc(srcLabel) + '</span></div>'
+        + '<div class="code-actions"><button type="button" class="btn-sec btn-sm" onclick="copyLlms(this)">' + ico('copy', 'ico-xs') + '<span>Copy /llms.txt</span></button><button type="button" class="btn-sec btn-sm" onclick="downloadLlms()">' + ico('download', 'ico-xs') + '<span>Download /llms.txt</span></button></div></div>'
+        + '<pre class="code-well">' + esc(lastLlms) + '</pre>'
+        + '</div>';
+    }
+    showToast(alertCount ? ('Scan complete · ' + alertCount + ' recall alert' + (alertCount === 1 ? '' : 's') + ' found') : ('Scan complete · ' + skus + ' SKUs audited'), alertCount ? 'error' : 'ok');
+  }catch(err){
+    const msg = (err && err.message) || 'Network error while scanning catalog';
+    if(out) out.innerHTML = '<div class="status-card bad"><span class="status-ico">' + ico('alertTriangle') + '</span><div><strong>Catalog scan failed</strong><p class="status-desc">' + esc(msg) + '</p></div></div>';
+    showToast(msg, 'error');
+  }finally{
+    setScanBusy(false);
+    if(out) out.removeAttribute('aria-busy');
+  }
+}
+async function copyLlms(btn){
+  if(!lastLlms) return;
+  let copied = false;
+  try{
+    if(navigator.clipboard && typeof navigator.clipboard.writeText === 'function'){
+      await navigator.clipboard.writeText(lastLlms);
+      copied = true;
+    }
+  }catch{}
+  if(!copied){
+    try{
+      const ta = document.createElement('textarea');
+      ta.value = lastLlms;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      copied = document.execCommand('copy');
+      document.body.removeChild(ta);
+    }catch{}
+  }
+  if(copied){
+    showToast('Copied /llms.txt to clipboard', 'ok');
+    if(btn){
+      btn.innerHTML = ico('check', 'ico-xs') + '<span>Copied</span>';
+      clearTimeout(btn._copyTimer);
+      btn._copyTimer = setTimeout(() => { btn.innerHTML = ico('copy', 'ico-xs') + '<span>Copy /llms.txt</span>'; }, 1800);
+    }
+  }else{
+    showToast('Clipboard access blocked — copy from preview below', 'error');
+  }
+}
 function downloadLlms(){
   if(!lastLlms) return;
   const blobUrl = URL.createObjectURL(new Blob([lastLlms], { type: 'text/markdown' }));
@@ -400,12 +953,16 @@ function downloadLlms(){
   a.download = 'llms.txt';
   a.click();
   setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+  showToast('Downloaded llms.txt', 'ok');
 }
 async function pingEmbeddedSession(){
   const badge = $('authStatus');
   const onVerified = (d) => {
     applySessionShop(d.shop);
-    if(badge) badge.innerHTML = '<span class="good">✓ Shopify App Bridge Connected · Session Token Verified (' + esc(d.shop) + ')</span>';
+    if(badge){
+      badge.className = 'pill live';
+      badge.innerHTML = ico('checkCircle', 'ico-xs') + '<span>Shopify App Bridge verified · ' + esc(d.shop) + '</span>';
+    }
     return true;
   };
   try{

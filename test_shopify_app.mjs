@@ -90,13 +90,109 @@ assert(html.includes('https://eurocompliancestudio.com/privacy'));
 assert(html.includes('(!r.ok || !d?.authenticated) && headers.Authorization'));
 assert(html.includes('URL.revokeObjectURL'));
 assert(html.includes('authenticatedShop'));
-const scriptSrc = html.match(/<script>([\s\S]*?)<\/script>/)[1];
-new Function(scriptSrc);
-// Execute client esc() + syncPricingLinks() guards directly to verify XSS & open-redirect protection
-const mockEls = { upgradeTopBtn: { href: '', setAttribute(k, v) { this[k] = v; } } };
-const clientCheck = new Function('document', 'window', `${scriptSrc}\nreturn { esc, syncPricingLinks, getUrl: () => managedPricingUrl };`)(
+const inlineScripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)]
+  .filter((m) => !/\bsrc\s*=/i.test(m[1]))
+  .map((m) => m[2]);
+assert(inlineScripts.length >= 1, 'Expected at least one inline <script>');
+for (const src of inlineScripts) new Function(src);
+const scriptSrc = inlineScripts[0];
+
+// Verify EVERY $(id) DOM reference in inline script exists in rendered HTML
+const allInlineJs = inlineScripts.join('\n');
+const referencedIds = new Set([...allInlineJs.matchAll(/\$\(\s*['"]([a-zA-Z0-9_-]+)['"]\s*\)/g)].map((m) => m[1]));
+for (const id of ['upgradeTopBtn', 'managePlansLink', 'btnChooseFree', 'btnChoosePro']) referencedIds.add(id);
+assert(referencedIds.size >= 12, `Expected >=12 DOM ID references, got ${referencedIds.size}`);
+for (const id of referencedIds) {
+  assert(new RegExp(`\\bid="${id}"`).test(html), `Missing DOM element id="${id}" referenced by $('${id}') in rendered HTML`);
+}
+
+// Design craft, accessibility, OKLCH, responsive mobile 2x2 KPI, and SVG identity invariants
+assert(html.includes('<label for="shop"'), 'Expected explicit <label for="shop">');
+assert(html.includes('tabular-nums'), 'Expected font-variant-numeric: tabular-nums');
+assert(html.includes('prefers-reduced-motion'), 'Expected @media (prefers-reduced-motion: reduce)');
+assert(html.includes('aria-live="polite"') && html.includes('role="status"'), 'Expected accessible toast/status aria-live region');
+assert(html.includes('<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,'), 'Expected inline SVG favicon');
+assert(/@media\s*\(max-width:\s*560px\)\s*\{[\s\S]*?\.kpi\s*\{[^}]*grid-template-columns:\s*repeat\(2,/i.test(html), 'Expected mobile <=560px 2x2 .kpi grid');
+assert(html.includes('oklch(') && html.includes('env(safe-area-inset-') && html.includes(':focus-visible'), 'Expected OKLCH tokens, safe-area insets, and :focus-visible');
+assert(html.includes('text-wrap:balance') && html.includes('text-wrap:pretty') && html.includes('max-width:960px'), 'Expected fluid typography wrap rules and 960px container');
+assert(html.includes('Scanning catalog…') && html.includes('skel-wrap'), 'Expected skeleton shimmer loading state');
+assert(!/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u.test(html), 'Rendered HTML must use crisp inline SVGs, zero emojis');
+
+// Execute client esc(), syncPricingLinks(), and runScan() flows directly to verify XSS, open-redirect, skeleton, verified, recall-alert, and error UX
+const makeMockEl = (extra = {}) => ({
+  href: '',
+  value: '',
+  innerHTML: '',
+  className: '',
+  disabled: false,
+  attrs: {},
+  classList: {
+    set: new Set(),
+    add(c) { this.set.add(c); },
+    remove(c) { this.set.delete(c); },
+    toggle(c, on) { if (on) this.set.add(c); else this.set.delete(c); },
+  },
+  setAttribute(k, v) { this.attrs[k] = v; this[k] = v; },
+  removeAttribute(k) { delete this.attrs[k]; },
+  ...extra,
+});
+const mockEls = {
+  shop: makeMockEl({ value: 'acme.myshopify.com' }),
+  scanBtn: makeMockEl(),
+  out: makeMockEl(),
+  toast: makeMockEl(),
+  upgradeTopBtn: makeMockEl(),
+  managePlansLink: makeMockEl(),
+  btnChooseFree: makeMockEl(),
+  btnChoosePro: makeMockEl(),
+  planPill: makeMockEl(),
+  cardFree: makeMockEl(),
+  cardPro: makeMockEl(),
+  freeBadge: makeMockEl(),
+  proBadge: makeMockEl(),
+};
+let sawSkeletonMidScan = false;
+let mockScanPayload = {
+  ok: true,
+  status: 200,
+  body: {
+    ai_shopping_geo_score: 85,
+    products_scanned: 12,
+    has_llms_txt: true,
+    catalog_source: 'shopify_admin_graphql',
+    global_recalls_checked: 40,
+    recall_alerts_count: 0,
+    recall_alerts: [],
+    generated_llms_txt: '# acme.myshopify.com\n',
+  },
+};
+const clientCheck = new Function('document', 'window', 'fetch', 'setTimeout', 'clearTimeout', `${scriptSrc}\nreturn { esc, syncPricingLinks, runScan, refreshBillingStatus, getUrl: () => managedPricingUrl };`)(
   { getElementById: (id) => mockEls[id] || null },
   { addEventListener() {} },
+  async (u) => {
+    if (String(u).startsWith('/api/scan')) {
+      if (mockEls.scanBtn.disabled && mockEls.scanBtn.innerHTML.includes('Scanning catalog…') && mockEls.out.innerHTML.includes('skel-wrap')) {
+        sawSkeletonMidScan = true;
+      }
+      return { ok: mockScanPayload.ok, status: mockScanPayload.status, json: async () => mockScanPayload.body };
+    }
+    if (String(u).startsWith('/api/billing/status')) {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          authenticated: true,
+          shop: 'acme.myshopify.com',
+          is_pro: true,
+          current_plan: 'Pro Plan ($14.00/mo)',
+          managed_pricing_url: 'https://admin.shopify.com/store/acme/charges/ultrathink-geo-recall-shield/pricing_plans',
+        }),
+      };
+    }
+    return { ok: false, status: 404, json: async () => ({}) };
+  },
+  () => 1,
+  () => {},
 );
 assert.equal(clientCheck.esc(`a'b"<>&`), 'a&#39;b&quot;&lt;&gt;&amp;');
 const initialUrl = clientCheck.getUrl();
@@ -105,6 +201,48 @@ clientCheck.syncPricingLinks('https://evil.com/charges/x/pricing_plans');
 assert.equal(clientCheck.getUrl(), initialUrl, 'Non-Shopify URLs must be rejected by syncPricingLinks');
 clientCheck.syncPricingLinks('https://admin.shopify.com/store/demo/charges/ultrathink-geo-recall-shield/pricing_plans');
 assert.equal(mockEls.upgradeTopBtn.href, 'https://admin.shopify.com/store/demo/charges/ultrathink-geo-recall-shield/pricing_plans');
+
+// Verify runScan() mid-flight skeleton shimmer, verified state, recall-alert state (with javascript: URL stripped), error state, and Pro billing UI state
+await clientCheck.runScan();
+assert.equal(sawSkeletonMidScan, true, 'Expected skeleton shimmer + disabled Scanning catalog… button while runScan() is in flight');
+assert.equal(mockEls.scanBtn.disabled, false);
+assert(mockEls.out.innerHTML.includes('Zero active safety recall matches'));
+assert(mockEls.out.innerHTML.includes('Admin GraphQL'));
+assert(mockEls.toast.innerHTML.includes('12 SKUs audited'));
+
+await clientCheck.refreshBillingStatus();
+assert.equal(mockEls.cardPro.classList.set.has('active'), true);
+assert.equal(mockEls.cardFree.classList.set.has('active'), false);
+assert(mockEls.planPill.innerHTML.includes('Pro Plan ($14.00/mo)'));
+assert(mockEls.upgradeTopBtn.innerHTML.includes('Manage Pro plan'));
+
+mockScanPayload = {
+  ok: true,
+  status: 200,
+  body: {
+    ai_shopping_geo_score: 45,
+    products_scanned: 8,
+    has_llms_txt: false,
+    catalog_source: 'products_json',
+    global_recalls_checked: 40,
+    recall_alerts_count: 2,
+    recall_alerts: [
+      { product_title: 'Kids Bottle', match_reason: 'GTIN Match (3760123456789)', recall_source: 'FR_RAPPELCONSO', recall_reference: '2026-01', official_url: 'https://rappel.conso.gouv.fr/1' },
+      { product_title: 'Unsafe Link Item', match_reason: 'Brand Match', recall_source: 'US_CPSC', recall_reference: '2026-02', official_url: 'javascript:evil()' },
+    ],
+    generated_llms_txt: '# acme.myshopify.com\n',
+  },
+};
+await clientCheck.runScan();
+assert(mockEls.out.innerHTML.includes('2</span> Active Safety Recall Matches'));
+assert(mockEls.out.innerHTML.includes('https://rappel.conso.gouv.fr/1'));
+assert(!mockEls.out.innerHTML.includes('javascript:evil()'), 'Non-HTTP official_url must be blocked in recall cards');
+assert(mockEls.toast.innerHTML.includes('2 recall alerts found'));
+
+mockScanPayload = { ok: false, status: 400, body: { error: 'Invalid public Shopify store domain' } };
+await clientCheck.runScan();
+assert.equal(mockEls.scanBtn.disabled, false);
+assert(mockEls.out.innerHTML.includes('Catalog scan failed') && mockEls.out.innerHTML.includes('Invalid public Shopify store domain'));
 
 // 2. Mandatory GDPR Compliance Webhook HMAC verification (GET->405, >262KB->413, bad->401, good->200)
 const payload = JSON.stringify({ shop_id: 123, shop_domain: 'acme.myshopify.com', note: 'café' });
