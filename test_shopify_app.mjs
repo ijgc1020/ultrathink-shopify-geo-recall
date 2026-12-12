@@ -115,7 +115,7 @@ assert(html.includes('<link rel="icon" type="image/svg+xml" href="data:image/svg
 assert(/@media\s*\(max-width:\s*560px\)\s*\{[\s\S]*?\.kpi\s*\{[^}]*grid-template-columns:\s*repeat\(2,/i.test(html), 'Expected mobile <=560px 2x2 .kpi grid');
 assert(html.includes('oklch(') && html.includes('env(safe-area-inset-') && html.includes(':focus-visible'), 'Expected OKLCH tokens, safe-area insets, and :focus-visible');
 assert(html.includes('text-wrap:balance') && html.includes('text-wrap:pretty') && html.includes('max-width:960px'), 'Expected fluid typography wrap rules and 960px container');
-assert(html.includes('Scanning catalog…') && html.includes('skel-wrap'), 'Expected skeleton shimmer loading state');
+assert(html.includes('Scanning catalog…') && html.includes('skel-wrap'), 'Expected loading placeholder loading state');
 assert(!/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u.test(html), 'Rendered HTML must use crisp inline SVGs, zero emojis');
 
 // Execute client esc(), syncPricingLinks(), and runScan() flows directly to verify XSS, open-redirect, skeleton, verified, recall-alert, and error UX
@@ -202,13 +202,13 @@ assert.equal(clientCheck.getUrl(), initialUrl, 'Non-Shopify URLs must be rejecte
 clientCheck.syncPricingLinks('https://admin.shopify.com/store/demo/charges/ultrathink-geo-recall-shield/pricing_plans');
 assert.equal(mockEls.upgradeTopBtn.href, 'https://admin.shopify.com/store/demo/charges/ultrathink-geo-recall-shield/pricing_plans');
 
-// Verify runScan() mid-flight skeleton shimmer, verified state, recall-alert state (with javascript: URL stripped), error state, and Pro billing UI state
+// Verify runScan() mid-flight loading placeholder, verified state, recall-alert state (with javascript: URL stripped), error state, and Pro billing UI state
 await clientCheck.runScan();
-assert.equal(sawSkeletonMidScan, true, 'Expected skeleton shimmer + disabled Scanning catalog… button while runScan() is in flight');
+assert.equal(sawSkeletonMidScan, true, 'Expected loading placeholder + disabled Scanning catalog… button while runScan() is in flight');
 assert.equal(mockEls.scanBtn.disabled, false);
-assert(mockEls.out.innerHTML.includes('Zero active safety recall matches'));
+assert(mockEls.out.innerHTML.includes('No overlaps in the sampled notices'));
 assert(mockEls.out.innerHTML.includes('Admin GraphQL'));
-assert(mockEls.toast.innerHTML.includes('12 SKUs audited'));
+assert(mockEls.toast.innerHTML.includes('12 products checked'));
 
 await clientCheck.refreshBillingStatus();
 assert.equal(mockEls.cardPro.classList.set.has('active'), true);
@@ -234,10 +234,10 @@ mockScanPayload = {
   },
 };
 await clientCheck.runScan();
-assert(mockEls.out.innerHTML.includes('2</span> Active Safety Recall Matches'));
+assert(mockEls.out.innerHTML.includes('2 possible recall matches'));
 assert(mockEls.out.innerHTML.includes('https://rappel.conso.gouv.fr/1'));
 assert(!mockEls.out.innerHTML.includes('javascript:evil()'), 'Non-HTTP official_url must be blocked in recall cards');
-assert(mockEls.toast.innerHTML.includes('2 recall alerts found'));
+assert(mockEls.toast.innerHTML.includes('2 possible matches to review'));
 
 mockScanPayload = { ok: false, status: 400, body: { error: 'Invalid public Shopify store domain' } };
 await clientCheck.runScan();
@@ -646,4 +646,4 @@ await withMockFetch(
   },
 );
 
-console.log(`PASS Shopify GEO & Recall Shield v1.4: CSP+AppBridge=PASS, ManagedPricing=PASS, JWT+AESGCM+CSRF=PASS, GDPR=200/401/405/413, GTINMatch=PASS, BillingAuth+SubMocks=PASS, StaticCache=200/304, SitemapCap=25, LiveScan=${scan.products_scanned} SKUs, Recalls=${scan.global_recalls_checked}`);
+console.log(`PASS Shopify GEO & Recall Shield v2.0: CSP+AppBridge=PASS, ManagedPricing=PASS, JWT+AESGCM+CSRF=PASS, GDPR=200/401/405/413, GTINMatch=PASS, BillingAuth+SubMocks=PASS, StaticCache=200/304, SitemapCap=25, LiveScan=${scan.products_scanned} products, Recalls=${scan.global_recalls_checked}`);

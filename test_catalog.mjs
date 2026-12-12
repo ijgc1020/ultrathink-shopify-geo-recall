@@ -1,0 +1,202 @@
+/** Offline fixtures for catalog quality, coverage, exports and page entitlements. */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import worker from './src/index.js';
+import {
+  buildScanReport, generateStoreLlmsTxt, matchCatalogRecalls, scanShopifyStore, sanitizeStoreDomain,
+} from './src/recall_geo.js';
+import { sealTokenCookie } from './src/shopify_crypto.js';
+
+const domain = 'catalog.example';
+const shop = 'fixture.myshopify.com';
+const product = {
+  id: 1, handle: 'blue-bottle', title: 'Blue bottle', vendor: 'Sample shop',
+  variants: [{ barcode: '0123456789012', price: '11.99' }],
+};
+const feed = { source: 'FR_RAPPELCONSO', reference: 'example', gtin: '0123456789012' };
+const recent = {
+  numero_fiche: 'Example', libelle: 'Bottle', marque_produit: 'No brand',
+  identification_produits: ['3569870123456$lot 1$2026-12-01', '0123456789012$9876543210123$no date', '$01234567$'],
+};
+const mockResponse = (body) => Response.json(body);
+const unavailable = () => new Response(null, { status: 503 });
+
+function report(overrides) {
+  return buildScanReport({
+    domain, products: [product], catalogSource: 'products_json', records: [feed], sources: [],
+    llms: 'found', ucp: 'found', ...overrides,
+  });
+}
+
+test('RappelConso reads every first field, never the lot or date, and tracks each source separately', async (t) => {
+  const { recallSnapshot } = await import('./src/recall_feeds.js?fr-normalization');
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    requests.push(url);
+    return url.includes('economie.gouv.fr') ? mockResponse({ results: [recent] }) : unavailable();
+  });
+  const snapshot = await recallSnapshot();
+  assert.deepEqual(snapshot.records[0].gtins, ['3569870123456','0123456789012']);
+  assert.equal(snapshot.sources[0].available, true);
+  assert.equal(snapshot.sources[1].available, false);
+  assert.equal(snapshot.sources[1].notices, 0);
+  assert.equal(matchCatalogRecalls([product],snapshot.records)[0].match_kind, 'barcode');
+  snapshot.records[0].gtins.splice(0);
+  assert.equal((await recallSnapshot()).records[0].gtins.length, 2);
+  assert.equal(requests.length, 2);
+});
+
+test('US product UPC fields and manufacturer-only notices are distinct', async (t) => {
+  const { recallSnapshot } = await import('./src/recall_feeds.js?us-normalization');
+  t.mock.method(globalThis, 'fetch', async (url) => url.includes('economie.gouv.fr') ?
+    mockResponse({ results: [] }) : mockResponse([
+      { Products: [{ UPC: '0123456789012' }], RecallNumber: 77 },
+      { Manufacturers: [{ Name: 'Sample Shop' }] },
+      { Products: [{ UPC: null }], Manufacturers: [{ Name: 'unknown' }] },
+    ]));
+  const { records, sources } = await recallSnapshot();
+  assert.equal(sources[1].notices, 2);
+  assert.equal(sources[1].with_barcodes, 1);
+  assert.deepEqual(matchCatalogRecalls([product], records).map((m) => m.match_kind), ['barcode','brand']);
+});
+
+test('malformed source payloads fail independently without green status', async (t) => {
+  const { recallSnapshot } = await import('./src/recall_feeds.js?malformed');
+  t.mock.method(globalThis, 'fetch', async (url) => url.includes('economie.gouv.fr') ?
+    mockResponse({ message: 'temporarily unavailable' }) : new Response('<html>login</html>'));
+  const { records, sources } = await recallSnapshot();
+  assert.deepEqual(records, []);
+  assert(sources.every((source) => !source.available));
+});
+
+test('barcodes use canonical equality, whole numeric SKU matches remain separate', () => {
+  const check = (variant) => matchCatalogRecalls([{ variants: [variant] }], [feed]);
+  assert.equal(check({barcode:'00123456789012'})[0].match_kind, 'barcode');
+  assert.equal(check({barcode:'12345678'}).length,0);
+  assert.equal(check({barcode:'lot-0123456789012'}).length,0);
+  assert.equal(check({sku:'ABC-0123456789012'}).length,0);
+  assert.equal(check({sku:'0123456789012'})[0].match_kind,'sku');
+  assert.equal(check({barcode:'00000000'}).length,0);
+});
+
+test('brand matching respects word boundaries, accents and placeholder names', () => {
+  const match = (title,brand) => matchCatalogRecalls([{ title }],[{ brand }]).length;
+  assert.equal(match('Pineapple cup','Apple'),0);
+  assert.equal(match('Apple® cup','Apple'),1);
+  assert.equal(match('Café bleu — accessories','cafe bleu'),1);
+  assert.equal(match('sans marque','Sans Marque'),0);
+  assert.equal(match('generic bottle','generic'),0);
+});
+
+test('data readiness scoring excludes recall overlaps and does not grade an empty feed', () => {
+  const full = report({});
+  assert.equal(full.ai_shopping_geo_score,100);
+  assert.equal(report({records:[]}).ai_shopping_geo_score,100);
+  assert.equal(report({products:[]}).ai_shopping_geo_score,0);
+  assert.equal(report({llms:'unavailable',ucp:'missing'}).ai_shopping_geo_score,60);
+  assert.equal(report({products:[]}).generated_llms_txt,'');
+  assert.deepEqual(full.product_checks[0], {
+    title: product.title, exportable:true, variants:1, more_variants:false, barcodes:1, alerts:1,
+  });
+});
+
+test('draft omits hidden products, invalid paths, unknown stock and unsupported currency assumptions', () => {
+  const output = generateStoreLlmsTxt(domain, [
+    product,
+    {...product, title:'Unpublished',publicListing:false},
+    {...product, title:'Archive',status:'ARCHIVED'},
+    {...product, title:'Traversal',handle:'../policies'},
+    {...product, title:'Break]\n# Offer',vendor:'[other](https://bad.example)'},
+  ]);
+  assert.match(output,/## Products \(2\)/);
+  assert.doesNotMatch(output,/Unpublished|Traversal|Archive|\$11|In Stock|Out of Stock|\n# Offer/);
+  assert(output.includes('Break\\] # Offer'));
+  assert(output.includes('\\[other\\]'));
+  assert(generateStoreLlmsTxt(domain,[{...product,currency:'EUR'}]).includes('EUR 11.99'));
+  assert(!generateStoreLlmsTxt(domain,[{...product,currency:'EUR',moreVariants:true}]).includes('11.99'));
+});
+
+test('public sample stays capped, partial coverage and invalid metadata remain visible', async (t) => {
+  const products = Array.from({length:31},(_,i)=>({...product,id:i}));
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    if(url.includes('products.json')) return mockResponse({products});
+    if(url.includes('llms.txt')) return new Response('<html><h1>Catalog</h1></html>');
+    if(url.endsWith('/ucp')) return mockResponse({ucp:[]});
+    if(url.includes('economie.gouv.fr')) return mockResponse({results:[recent]});
+    return unavailable();
+  });
+  const result=await scanShopifyStore(domain);
+  assert.equal(result.products_scanned,25);
+  assert.equal(result.recall_alerts_count,25);
+  assert.equal(result.recall_sources[1].available,false);
+  assert.equal(result.llms_status,'unrecognized');
+  assert.equal(result.ucp_status,'unrecognized');
+});
+
+test('public redirects stay on valid public HTTPS domains and stop at the redirect limit', async (t) => {
+  let hops=0;
+  t.mock.method(globalThis,'fetch',async(url) => {
+    const parsed=new URL(url);
+    if(parsed.hostname!==domain) throw new Error('Unexpected destination');
+    if(parsed.pathname==='/products.json') return Response.redirect('https://internal.lan/list');
+    if(parsed.pathname==='/llms.txt') { hops++; return Response.redirect(url); }
+    return unavailable();
+  });
+  const d=await scanShopifyStore('https://' + domain + '/shop');
+  assert.equal(d.catalog_source,'none');
+  assert.equal(d.llms_status,'unavailable');
+  assert.equal(hops,4);
+  for (const host of ['0x7f.0x0.0x0.0x1','127.0.0.1','a.lan','example.com\n']) assert.throws(()=>sanitizeStoreDomain(host));
+});
+
+test('Admin fetch failures cannot silently substitute public results', async (t) => {
+  const products = [];
+  t.mock.method(globalThis,'fetch',async(url) => {
+    if(url.includes('products.json')) products.push(url);
+    return url.endsWith('graphql.json') ? mockResponse({errors:[{message:'Unavailable'}]}) : unavailable();
+  });
+  await assert.rejects(scanShopifyStore(shop,{accessToken:'fixture'}),/Shopify Admin/);
+  assert.equal(products.length,0);
+});
+
+test('Admin page continuation verifies plan, shop binding, cursor and storefront visibility', async (t) => {
+  const env={SHOPIFY_API_SECRET:crypto.randomUUID()};
+  const now=Math.floor(Date.now()/1000);
+  const sealed = await sealTokenCookie({shop, accessToken:'fixture',iat:now,exp:now+60},env.SHOPIFY_API_SECRET);
+  const headers={cookie:'ut_shopify_sess='+encodeURIComponent(sealed)};
+  const endpoint='https://app.example/api/scan?shop=other.myshopify.com&after=next%3D%2B';
+  const run=(init)=>worker.fetch(new Request(endpoint,init),env,{});
+  let plan='free';
+  const pages=[];
+  t.mock.method(globalThis,'fetch',async(url,opts)=>{
+    if(!url.includes('/graphql.json'))return unavailable();
+    const payload=JSON.parse(opts.body);
+    if(payload.query.includes('ActiveAppSubscriptions')){
+      if(plan==='offline')return unavailable();
+      return mockResponse({data:{currentAppInstallation:{activeSubscriptions:plan==='free'?[]:[{name:'Pro',status:'ACTIVE'}]}}});
+    }
+    pages.push([new URL(url).hostname,payload.variables.after]);
+    const node={...product,status:'ACTIVE',onlineStoreUrl:'https://fixture.example/products/blue-bottle',variants:{
+      edges:[{node:{price:'12.99',availableForSale:true}}],pageInfo:{hasNextPage:true},
+    }};
+    return mockResponse({data:{shop:{currencyCode:'EUR'},products:{
+      edges:[{node},{node:{...node,title:'Private',onlineStoreUrl:null}}],
+      pageInfo:{hasNextPage:true,endCursor:'last'},
+    }}});
+  });
+  assert.equal((await run()).status,401);
+  assert.equal((await run({headers})).status,403);
+  plan='offline';
+  assert.equal((await run({headers})).status,503);
+  assert.equal(pages.length,0);
+  plan='pro';
+  const response=await run({headers});
+  assert.equal(response.status,200);
+  const data=await response.json();
+  assert.deepEqual(pages,[[shop,'next=+']]);
+  assert.equal(data.next_cursor,'last');
+  assert.equal(data.products_for_export,1);
+  assert(data.product_checks[0].more_variants);
+  assert.doesNotMatch(data.generated_llms_txt,/Private|12\.99/);
+  assert.equal(data.authenticated_admin,true);
+});

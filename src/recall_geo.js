@@ -2,26 +2,34 @@
 
 import { isValidShopDomain } from './shopify_crypto.js';
 
+import { matchCatalogRecalls, numericIdentifier, recallSnapshot } from './recall_feeds.js';
+export { fetchDirectGlobalRecalls, matchCatalogRecalls } from './recall_feeds.js';
+
 const PUBLIC_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
 const BLOCKED_DOMAIN_SUFFIXES = ['.local', '.internal', '.localhost', '.lan', '.arpa', '.eurocompliancestudio.com'];
-const IGNORED_RECALL_BRANDS = new Set(['sans marque', 'n/a', 'none', 'unknown', 'generic']);
 const DEFAULT_API_VERSION = '2026-01';
 const ADMIN_GRAPHQL_TIMEOUT_MS = 6000;
 const UPSTREAM_FETCH_TIMEOUT_MS = 5000;
-const RECALL_MEM_TTL_MS = 5 * 60_000;
-const RECALL_EDGE_TTL_SEC = 30 * 60;
-const RECALL_CACHE_KEY = 'https://cache.ultrathink.internal/global-recalls-v1';
+const MAX_CATALOG_BYTES = 4 * 1024 * 1024;
+const MAX_MANIFEST_BYTES = 65_536;
 const MAX_LLMS_BYTES = 4096;
 const MAX_SITEMAP_BYTES = 131_072;
 const MAX_SITEMAP_PRODUCTS = 25;
 const DEC = new TextDecoder();
-let recallMemCache = { ts: 0, data: null };
 
 const cancelBody = (resp) => resp?.body?.cancel?.().catch?.(() => {});
 
-const ADMIN_PRODUCTS_QUERY = `query UltrathinkCatalogScan {
-  products(first: 50, sortKey: UPDATED_AT, reverse: true) {
-    edges { node { id handle title vendor status variants(first: 10) { edges { node { price sku barcode inventoryQuantity } } } } }
+const ADMIN_PRODUCTS_QUERY = `query UltrathinkCatalogScan($after: String) {
+  shop { currencyCode }
+  products(first: 50, after: $after, sortKey: UPDATED_AT, reverse: true) {
+    pageInfo { hasNextPage endCursor }
+    edges { node {
+      id handle title vendor status onlineStoreUrl
+      variants(first: 10) {
+        pageInfo { hasNextPage }
+        edges { node { price sku barcode availableForSale } }
+      }
+    } }
   }
 }`;
 
@@ -41,7 +49,8 @@ export function sanitizeStoreDomain(raw) {
   if (/[\r\n]/.test(str)) throw new Error('Invalid public Shopify store domain');
   const dom = str.trim().replace(/^https?:\/\//i, '').split(/[/?#:]/)[0].toLowerCase();
   if (
-    !PUBLIC_HOST_RE.test(dom) ||
+    dom.length > 253 || !PUBLIC_HOST_RE.test(dom) || !/[a-z]/.test(dom.split('.').at(-1)) ||
+    /^0x[0-9a-f]+$/.test(dom.split('.').at(-1)) ||
     /^[0-9.]+$/.test(dom) ||
     dom === 'eurocompliancestudio.com' ||
     BLOCKED_DOMAIN_SUFFIXES.some((s) => dom.endsWith(s))
@@ -69,7 +78,7 @@ function formatPlanPrice(amount, currencyCode, interval) {
 /** Query active Managed Pricing / Billing API subscriptions via Shopify Admin GraphQL. */
 export async function fetchActiveAppSubscriptions(shop, accessToken, apiVersion = DEFAULT_API_VERSION) {
   const resp = await fetch(`https://${shop}/admin/api/${apiVersion}/graphql.json`, {
-    method: 'POST',
+    method: 'POST', redirect: 'error',
     headers: { 'content-type': 'application/json', 'x-shopify-access-token': accessToken },
     body: JSON.stringify({ query: ACTIVE_SUBS_QUERY }),
     signal: AbortSignal.timeout(ADMIN_GRAPHQL_TIMEOUT_MS),
@@ -127,7 +136,7 @@ export function buildBillingMutation(returnUrl, priceUsd = '14.00', trialDays = 
 
 async function postShopifyOAuthToken(shop, body, errLabel) {
   const resp = await fetch(`https://${shop}/admin/oauth/access_token`, {
-    method: 'POST',
+    method: 'POST', redirect: 'error',
     headers: { 'content-type': 'application/json', accept: 'application/json' },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(ADMIN_GRAPHQL_TIMEOUT_MS),
@@ -159,47 +168,68 @@ export function exchangeOAuthCode(shop, code, apiKey, apiSecret) {
   return postShopifyOAuthToken(shop, { client_id: apiKey, client_secret: apiSecret, code }, 'Shopify OAuth token exchange');
 }
 
-/** Fetch authenticated merchant catalog products (including GTIN/EAN barcodes!) via Shopify Admin GraphQL. */
-export async function fetchAdminProducts(shop, accessToken, apiVersion = DEFAULT_API_VERSION) {
-  const resp = await fetch(`https://${shop}/admin/api/${apiVersion}/graphql.json`, {
-    method: 'POST',
+/** A single page. The Worker verifies the session and plan before accepting continuation requests. */
+async function fetchAdminPage(shop, accessToken, apiVersion, after = null) {
+  const response = await fetch(`https://${shop}/admin/api/${apiVersion}/graphql.json`, {
+    method: 'POST', redirect: 'error',
     headers: { 'content-type': 'application/json', 'x-shopify-access-token': accessToken },
-    body: JSON.stringify({ query: ADMIN_PRODUCTS_QUERY }),
+    body: JSON.stringify({ query: ADMIN_PRODUCTS_QUERY, variables: { after } }),
     signal: AbortSignal.timeout(ADMIN_GRAPHQL_TIMEOUT_MS),
   });
-  if (!resp.ok) return [];
-  const data = await resp.json();
-  return (data?.data?.products?.edges || []).map(({ node }) => ({
-    id: node.id,
-    handle: node.handle,
-    title: node.title,
-    vendor: node.vendor || '',
-    status: node.status || 'ACTIVE',
-    variants: (node.variants?.edges || []).map((ve) => ({
-      price: ve.node.price || '0',
-      sku: ve.node.sku || '',
-      barcode: ve.node.barcode || '',
-      available: typeof ve.node.inventoryQuantity === 'number' ? ve.node.inventoryQuantity > 0 : true,
+  if (!response.ok) {
+    cancelBody(response);
+    throw new Error('Shopify Admin could not load products');
+  }
+  const data = await response.json();
+  const connection = data?.data?.products;
+  if (data.errors?.length || !Array.isArray(connection?.edges)) throw new Error('Incomplete Shopify catalog response');
+  const products = connection.edges.map(({ node }) => ({
+    id: node.id, handle: node.handle, title: node.title, vendor: node.vendor || '',
+    status: node.status, publicListing: Boolean(node.onlineStoreUrl && node.status === 'ACTIVE'),
+    moreVariants: Boolean(node.variants?.pageInfo?.hasNextPage),
+    currency: data.data.shop?.currencyCode || '',
+    variants: (node.variants?.edges || []).map(({ node: variant }) => ({
+      price: variant.price, sku: variant.sku || '', barcode: variant.barcode || '', available: variant.availableForSale,
     })),
   }));
+  const nextCursor = connection.pageInfo?.hasNextPage ? connection.pageInfo.endCursor : null;
+  return { products, nextCursor, catalogSource: 'shopify_admin_graphql', prodStatus: 0 };
 }
 
-/** Generate an AI-Shopping spec-compliant /llms.txt Markdown index from Shopify catalog products. */
+export async function fetchAdminProducts(shop, accessToken, apiVersion = DEFAULT_API_VERSION) {
+  return (await fetchAdminPage(shop, accessToken, apiVersion)).products;
+}
+
+function markdownText(value) {
+  return String(value ?? '').replace(/[\r\n\t]+/g, ' ').trim().replace(/[\\[\]<>*`_]/g, '\\$&');
+}
+
+function publishable(product) {
+  return product.publicListing !== false && (!product.status || product.status === 'ACTIVE') &&
+    typeof product.handle === 'string' && /^[\p{L}\p{M}\p{N}_-]+$/u.test(product.handle);
+}
+
+/** Only public listings belong in an export. Never assume a currency or stock level. */
 export function generateStoreLlmsTxt(domain, products) {
+  const listings = products.filter(publishable);
   const lines = [
-    `# ${domain} — AI Shopping & Product Catalog Index`,
-    '',
-    '> Structured catalog feed generated by Ultrathink GEO & Recall Shield (https://app.eurocompliancestudio.com) for ChatGPT Shopping, Perplexity, and Claude.',
-    '',
-    `## Featured Catalog (${products.length} Products)`,
+    `# ${domain} — Product catalog`, '',
+    '> Selected storefront listings. Confirm current prices and availability on each product page.',
+    '', `## Products (${listings.length})`,
   ];
-  for (const p of products.slice(0, 50)) {
-    const prices = (p.variants || []).map((v) => Number(v.price || 0)).filter((n) => Number.isFinite(n) && n > 0);
-    const priceStr = prices.length ? `$${Math.min(...prices).toFixed(2)}` : 'See store';
-    const avail = (p.variants || []).some((v) => v.available !== false) ? 'In Stock' : 'Out of Stock';
-    lines.push(`- [${p.title || 'Product'}](https://${domain}/products/${p.handle || ''}) — ${priceStr} (${avail})${p.vendor ? ` · Brand: ${p.vendor}` : ''}`);
+  for (const product of listings) {
+    const variants = product.variants || [];
+    const prices = variants.map((v) => Number(v.price)).filter((n) => Number.isFinite(n) && n > 0);
+    const details = [markdownText(product.vendor)];
+    if (prices.length && /^[A-Z]{3}$/.test(product.currency || '') && !product.moreVariants) {
+      details.push(`From ${product.currency} ${Math.min(...prices).toFixed(2)}`);
+    }
+    if (variants.some((variant) => variant.available === true)) details.push('Available');
+    else if (variants.length && !product.moreVariants && variants.every((variant) => variant.available === false)) details.push('Unavailable');
+    const detail = details.filter(Boolean).join(' · ');
+    lines.push(`- [${markdownText(product.title) || 'Product'}](https://${domain}/products/${encodeURIComponent(product.handle)})${detail ? ' — ' + detail : ''}`);
   }
-  lines.push('', '## Store Policies & Feeds', `- [Storefront](https://${domain})`, `- [Sitemap](https://${domain}/sitemap.xml)`);
+  lines.push('', '## Store links', `- [Storefront](https://${domain})`, `- [Sitemap](https://${domain}/sitemap.xml)`);
   return lines.join('\n') + '\n';
 }
 
@@ -225,98 +255,6 @@ async function readBoundedText(resp, maxBytes) {
   return DEC.decode(merged);
 }
 
-/** Fetch live official FR RappelConso (GTIN) + US CPSC safety recalls with 5m isolate + 30m edge cache. */
-export async function fetchDirectGlobalRecalls(ctx = null) {
-  const now = Date.now();
-  if (recallMemCache.data && now - recallMemCache.ts < RECALL_MEM_TTL_MS) return recallMemCache.data.slice();
-
-  const edgeCache = typeof caches !== 'undefined' && caches?.default ? caches.default : null;
-  const cacheReq = edgeCache ? new Request(RECALL_CACHE_KEY) : null;
-  if (edgeCache && cacheReq) {
-    try {
-      const hit = await edgeCache.match(cacheReq);
-      const cached = hit ? await hit.json() : null;
-      if (Array.isArray(cached) && cached.length > 0) {
-        recallMemCache = { ts: now, data: cached };
-        return cached.slice();
-      }
-    } catch {}
-  }
-
-  const sinceIso = new Date(now - 180 * 86_400_000).toISOString().slice(0, 10);
-  const reqOpts = { headers: { accept: 'application/json', 'user-agent': 'UltrathinkShopifyApp/1.2' }, signal: AbortSignal.timeout(UPSTREAM_FETCH_TIMEOUT_MS) };
-  const [frResp, usResp] = await Promise.all([
-    fetch('https://data.economie.gouv.fr/api/explore/v2.1/catalog/datasets/rappelconso-v2-gtin-espaces/records?limit=25&order_by=date_publication%20desc', reqOpts).catch(() => null),
-    fetch(`https://www.saferproducts.gov/RestWebServices/Recall?format=json&RecallDateStart=${sinceIso}`, reqOpts).catch(() => null),
-  ]);
-
-  const out = [];
-  if (frResp?.ok) {
-    try {
-      for (const r of (await frResp.json())?.results || []) {
-        out.push({ source: 'FR_RAPPELCONSO', reference: r.numero_fiche || '', brand: r.marque_produit || '', product: r.libelle || '', gtin: String(r.gtin || ''), official_url: r.lien_vers_la_fiche_rappel || '' });
-      }
-    } catch {}
-  } else cancelBody(frResp);
-
-  if (usResp?.ok) {
-    try {
-      const arr = await usResp.json();
-      for (const r of (Array.isArray(arr) ? arr : []).slice(0, 15)) {
-        out.push({ source: 'US_CPSC', reference: String(r.RecallNumber || r.RecallID || ''), brand: r.Manufacturers?.[0]?.Name || '', product: r.Title || r.Products?.[0]?.Name || '', gtin: '', official_url: r.URL || '' });
-      }
-    } catch {}
-  } else cancelBody(usResp);
-
-  if (out.length > 0) {
-    recallMemCache = { ts: Date.now(), data: out };
-    if (edgeCache && cacheReq) {
-      const putPromise = Promise.resolve()
-        .then(() => edgeCache.put(cacheReq, new Response(JSON.stringify(out), { headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': `public, max-age=${RECALL_EDGE_TTL_SEC}` } })))
-        .catch(() => {});
-      if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(putPromise);
-      else await putPromise;
-    }
-  }
-  return out.slice();
-}
-
-/** Match product catalog barcodes (GTIN/EAN/UPC), SKUs, and brand titles against global safety recalls. */
-export function matchCatalogRecalls(products, recalls) {
-  const normalizedRecalls = [];
-  for (const rec of recalls || []) {
-    const gtin = String(rec.gtin || '').replace(/\D/g, '');
-    const brandLow = String(rec.brand || '').toLowerCase().trim();
-    const validGtin = gtin.length >= 8 ? gtin : '';
-    const validBrand = brandLow.length >= 4 && !IGNORED_RECALL_BRANDS.has(brandLow) ? brandLow : '';
-    if (validGtin || validBrand) normalizedRecalls.push({ rec, gtin: validGtin, brandLow: validBrand });
-  }
-  if (!normalizedRecalls.length) return [];
-
-  const flaggedSkus = [];
-  for (const p of products || []) {
-    const codes = (p.variants || []).flatMap((v) => [v.barcode, v.sku]).map((c) => String(c || '').replace(/\D/g, '')).filter((s) => s.length >= 8);
-    const titleLow = String(p.title || '').toLowerCase();
-    const vendorLow = String(p.vendor || '').toLowerCase().trim();
-    for (const { rec, gtin, brandLow } of normalizedRecalls) {
-      const gtinMatch = Boolean(gtin) && codes.some((s) => s.includes(gtin) || gtin.includes(s));
-      const brandMatch = Boolean(brandLow) && (vendorLow === brandLow || titleLow.includes(brandLow));
-      if (gtinMatch || brandMatch) {
-        flaggedSkus.push({
-          product_id: String(p.id || ''),
-          product_title: p.title || '',
-          match_reason: gtinMatch ? `GTIN Match (${gtin})` : `Brand Recall Overlap (${rec.brand})`,
-          recall_source: rec.source,
-          recall_reference: rec.reference,
-          recall_product: rec.product,
-          official_url: rec.official_url,
-        });
-      }
-    }
-  }
-  return flaggedSkus;
-}
-
 /** Parse Shopify product handles from sitemap_products_1.xml when /products.json is disabled or bot-walled. */
 function parseProductsFromSitemap(xml) {
   const out = [];
@@ -326,85 +264,122 @@ function parseProductsFromSitemap(xml) {
     if (!pm) continue;
     const handle = pm[1];
     const title = blk.match(/<image:title>([\s\S]*?)<\/image:title>/i)?.[1]?.replace(/<!\[CDATA\[|\]\]>/g, '').trim() || '';
-    out.push({ id: handle, handle, title: title || handle.replace(/-/g, ' '), vendor: '', variants: [{ price: '0', available: true, sku: '', barcode: '' }] });
+    out.push({ id: handle, handle, title: title || handle.replace(/-/g, ' '), vendor: '', variants: [] });
     if (out.length >= MAX_SITEMAP_PRODUCTS) break;
   }
   return out;
 }
 
-async function fetchCatalog(domain, options, stdHeaders) {
-  if (options.accessToken) {
-    const products = await fetchAdminProducts(domain, options.accessToken, options.apiVersion || DEFAULT_API_VERSION);
-    if (products.length) return { products, catalogSource: 'shopify_admin_graphql', prodStatus: 0 };
+/** Storefront redirects may move between a custom domain and a Shopify domain. Revalidate every hop. */
+async function getPublicFile(domain, path, accept) {
+  const signal = AbortSignal.timeout(UPSTREAM_FETCH_TIMEOUT_MS);
+  let url = new URL('https://' + domain + path);
+  for (let count = 0; count <= 3; count++) {
+    const response = await fetch(url.href, {
+      redirect: 'manual', signal, headers: { 'accept-language': 'en-US,en;q=0.9', accept },
+    });
+    if (![301, 302, 303, 307, 308].includes(response.status)) return response;
+    cancelBody(response);
+    const location = response.headers.get('location');
+    if (!location) return null;
+    url = new URL(location, url);
+    if (url.protocol !== 'https:' || url.username || url.password || url.port || sanitizeStoreDomain(url.hostname) !== url.hostname) return null;
   }
+  return null;
+}
 
-  const prodResp = await fetch(`https://${domain}/products.json?limit=25`, {
-    headers: stdHeaders,
-    signal: AbortSignal.timeout(UPSTREAM_FETCH_TIMEOUT_MS),
-  }).catch(() => null);
-  const prodStatus = prodResp?.status || 0;
-  if (prodResp?.ok) {
+async function fetchCatalog(domain, options) {
+  if (options.accessToken) {
     try {
-      const pj = await prodResp.json();
-      const products = Array.isArray(pj?.products) ? pj.products : [];
-      if (products.length) return { products, catalogSource: 'products_json', prodStatus };
-    } catch {}
-  } else cancelBody(prodResp);
+      return await fetchAdminPage(domain, options.accessToken, options.apiVersion || DEFAULT_API_VERSION, options.after);
+    } catch {
+      // A public fallback would look like a completed admin scan while hiding variants and barcodes.
+      throw new Error('Shopify Admin could not load this catalog. Reopen the app in Shopify and try again.');
+    }
+  }
+  const response = await getPublicFile(domain, '/products.json?limit=25', 'application/json').catch(() => null);
+  const prodStatus = response?.status || 0;
+  if (response?.ok) {
+    try {
+      const payload = JSON.parse(await readBoundedText(response, MAX_CATALOG_BYTES));
+      const products = Array.isArray(payload?.products) ? payload.products : [];
+      const sample = products.filter((p) => p && typeof p.title === 'string' && typeof p.handle === 'string')
+        .slice(0, 25).map((p) => ({
+          id: p.id, handle: p.handle, title: p.title.slice(0, 512), vendor: String(p.vendor || '').slice(0, 256),
+          variants: Array.isArray(p.variants) ? p.variants.filter(Boolean) : [],
+        }));
+      if (sample.length) return { products: sample, catalogSource: 'products_json', prodStatus };
+    } catch { /* Retry the public product sitemap when JSON is missing or unreadable. */ }
+  } else cancelBody(response);
 
-  const smResp = await fetch(`https://${domain}/sitemap_products_1.xml`, {
-    headers: stdHeaders,
-    signal: AbortSignal.timeout(UPSTREAM_FETCH_TIMEOUT_MS),
-  }).catch(() => null);
-  if (smResp?.ok) {
-    const products = parseProductsFromSitemap(await readBoundedText(smResp, MAX_SITEMAP_BYTES));
+  const sitemap = await getPublicFile(domain, '/sitemap_products_1.xml', 'text/xml,application/xml').catch(() => null);
+  if (sitemap?.ok) {
+    const xml = await readBoundedText(sitemap, MAX_SITEMAP_BYTES).catch(() => '');
+    const products = parseProductsFromSitemap(xml);
     if (products.length) return { products, catalogSource: 'sitemap_products_xml', prodStatus };
-  } else cancelBody(smResp);
-
+  } else cancelBody(sitemap);
   return { products: [], catalogSource: 'none', prodStatus };
 }
 
-/** Run live GEO + Direct EU GPSR / US CPSC / FR RappelConso GTIN Recall Shield scan for a Shopify store. */
+async function checkFile(domain, path, accept, maxBytes, valid) {
+  const response = await getPublicFile(domain, path, accept).catch(() => null);
+  if (!response?.ok) {
+    cancelBody(response);
+    return [404, 410].includes(response?.status) ? 'missing' : 'unavailable';
+  }
+  try {
+    const text = await readBoundedText(response, maxBytes);
+    return valid(text) ? 'found' : 'unrecognized';
+  } catch { return 'unavailable'; }
+}
+
+function validUcp(text) {
+  try {
+    const manifest = JSON.parse(text);
+    return Boolean(manifest?.ucp && typeof manifest.ucp === 'object' && !Array.isArray(manifest.ucp));
+  } catch { return false; }
+}
+
 export async function scanShopifyStore(rawDomain, options = {}, ctx = null) {
   const domain = sanitizeStoreDomain(rawDomain);
-  const stdHeaders = { 'accept-language': 'en-US,en;q=0.9', accept: 'application/json,text/xml,*/*' };
-
-  const [llmsResp, ucpResp, recalls, { products, catalogSource, prodStatus }] = await Promise.all([
-    fetch(`https://${domain}/llms.txt`, { headers: stdHeaders, signal: AbortSignal.timeout(UPSTREAM_FETCH_TIMEOUT_MS) }).catch(() => null),
-    fetch(`https://${domain}/.well-known/ucp`, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(UPSTREAM_FETCH_TIMEOUT_MS) }).catch(() => null),
-    fetchDirectGlobalRecalls(ctx),
-    fetchCatalog(domain, options, stdHeaders),
+  const [llms, ucp, { records, sources }, { products, catalogSource, prodStatus, nextCursor }] = await Promise.all([
+    checkFile(domain, '/llms.txt', 'text/plain,text/markdown', MAX_LLMS_BYTES,
+      (text) => /^#\s+\S/m.test(text.trim()) && !/<(?:html|!doctype|head|body)\b/i.test(text.slice(0, 400))),
+    checkFile(domain, '/.well-known/ucp', 'application/json', MAX_MANIFEST_BYTES, validUcp),
+    recallSnapshot(ctx),
+    fetchCatalog(domain, options),
   ]);
 
-  let hasLlmsTxt = false;
-  if (llmsResp?.ok) {
-    const txt = await readBoundedText(llmsResp, MAX_LLMS_BYTES);
-    hasLlmsTxt = txt.trim().length > 20 && !/<html/i.test(txt.slice(0, 200));
-  } else cancelBody(llmsResp);
+  return buildScanReport({ domain, products, catalogSource, prodStatus, nextCursor, records, sources, llms, ucp });
+}
 
-  let hasUcpManifest = false;
-  if (ucpResp?.ok) {
-    try {
-      const uj = await ucpResp.json();
-      hasUcpManifest = Boolean(uj && typeof uj === 'object' && uj.ucp && typeof uj.ucp === 'object');
-    } catch {}
-  } else cancelBody(ucpResp);
-
-  const flaggedSkus = matchCatalogRecalls(products, recalls);
-  const llmsDraft = generateStoreLlmsTxt(domain, products);
-  const geoScore = Math.min(100, 30 + (hasLlmsTxt ? 30 : 0) + (hasUcpManifest ? 15 : 0) + (products.length > 0 ? 15 : 0) + (flaggedSkus.length === 0 ? 10 : 0));
-
+export function buildScanReport({ domain, products, catalogSource, prodStatus, nextCursor, records, sources, llms, ucp }) {
+  const alerts = matchCatalogRecalls(products, records);
+  const rows = products.map((product, index) => ({
+    title: product.title, exportable: publishable(product),
+    variants: product.variants.length, more_variants: Boolean(product.moreVariants),
+    barcodes: product.variants.filter((variant) => numericIdentifier(variant.barcode)).length,
+    alerts: alerts.filter((alert) => alert.product_index === index).length,
+  }));
+  const listed = rows.filter((row) => row.exportable).length;
+  const coded = rows.filter((row) => row.barcodes).length;
+  // This rubric estimates data readiness only. Recall mentions are never a ranking signal.
+  const points = {
+    listings: rows.length ? Math.round(40 * listed / rows.length) : 0,
+    identifiers: rows.length ? Math.round(20 * coded / rows.length) : 0,
+    llms: llms === 'found' ? 25 : 0, ucp: ucp === 'found' ? 15 : 0,
+  };
   return {
-    store_domain: domain,
-    authenticated_admin: Boolean(options.accessToken && catalogSource === 'shopify_admin_graphql'),
-    catalog_source: catalogSource,
-    products_http_status: prodStatus,
-    products_scanned: products.length,
-    has_llms_txt: hasLlmsTxt,
-    has_ucp_manifest: hasUcpManifest,
-    ai_shopping_geo_score: geoScore,
-    global_recalls_checked: recalls.length,
-    recall_alerts_count: flaggedSkus.length,
-    recall_alerts: flaggedSkus,
-    generated_llms_txt: llmsDraft,
+    store_domain: domain, scanned_at: new Date().toISOString(),
+    authenticated_admin: catalogSource === 'shopify_admin_graphql',
+    catalog_source: catalogSource, products_http_status: prodStatus,
+    products_scanned: products.length, products_for_export: listed, products_with_barcodes: coded,
+    product_checks: rows, next_cursor: nextCursor || null,
+    has_llms_txt: llms === 'found', has_ucp_manifest: ucp === 'found',
+    llms_status: llms, ucp_status: ucp, score_breakdown: points,
+    ai_shopping_geo_score: rows.length ? Object.values(points).reduce((a, b) => a + b, 0) : 0,
+    global_recalls_checked: records.length, recall_sources: sources,
+    recall_alerts_count: alerts.length, recall_alerts: alerts,
+    generated_llms_txt: listed ? generateStoreLlmsTxt(domain, products) : '',
   };
 }

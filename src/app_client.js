@@ -1,0 +1,466 @@
+export const appClient = String.raw`
+const $ = (id) => document.getElementById(id);
+let lastLlms = '';
+let authenticatedShop = '';
+let isScanning = false;
+let toastTimer = 0;
+function esc(v){return String(v??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
+function ico(name, cls){return '<svg class="' + (cls || 'ico') + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (ICONS[name] || '') + '</svg>';}
+function showToast(message, tone){
+  const el = $('toast');
+  if(!el) return;
+  const kind = tone === 'ok' || tone === 'error' ? tone : 'info';
+  const iconName = kind === 'ok' ? 'checkCircle' : (kind === 'error' ? 'alertTriangle' : 'info');
+  el.className = 'toast ' + kind;
+  el.innerHTML = ico(iconName) + '<span>' + esc(message) + '</span>';
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 3200);
+}
+function derivePricingUrl(shop){
+  const s = String(shop||'').trim().toLowerCase();
+  if(/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/.test(s)){
+    return 'https://admin.shopify.com/store/' + s.slice(0, -14) + '/charges/' + APP_HANDLE + '/pricing_plans';
+  }
+  return managedPricingUrl || ('https://admin.shopify.com/charges/' + APP_HANDLE + '/pricing_plans');
+}
+function syncPricingLinks(url){
+  if(typeof url !== 'string' || !/^https:\/\/admin\.shopify\.com\//.test(url)) return;
+  managedPricingUrl = url;
+  for(const id of ['upgradeTopBtn','managePlansLink','btnChooseFree','btnChoosePro']){
+    const el = $(id);
+    if(el) el.setAttribute('href', url);
+  }
+}
+function pricingDomain(value){
+  const raw = String(value || '').trim().toLowerCase().replace(/^https?:\/\//,'').split(/[/?#]/)[0];
+  return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/.test(raw) ? raw : '';
+}
+function continueToPlans(event){
+  event.preventDefault();
+  const input = $('planShop');
+  const shop = pricingDomain(input.value);
+  if(!shop){
+    input.setCustomValidity('Use the full store name ending in .myshopify.com.');
+    input.reportValidity();
+    input.addEventListener('input',() => input.setCustomValidity(''),{once:true});
+    return;
+  }
+  $('planDialog').close();
+  openManagedPricing(event, shop);
+}
+function openManagedPricing(ev, selected){
+  if(ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+  const shop = authenticatedShop || selected || pricingDomain($('shop').value);
+  if(!shop){
+    $('planShop').setCustomValidity('');
+    $('planDialog').showModal();
+    return;
+  }
+  const target = derivePricingUrl(shop);
+  syncPricingLinks(target);
+  const msg = $('billingMsg');
+  if(msg) msg.innerHTML = ico('external', 'ico-xs') + '<span>Opening Shopify Managed Pricing plan picker… <a class="notice-link" href="' + esc(target) + '" target="_top">Continue to Shopify Plans &rarr;</a></span>';
+  showToast('Opening Shopify Managed Pricing…', 'info');
+  try{ if(window.open(target, '_top')) return; }catch{}
+  try{ (window.top || window).location.href = target; }catch{ window.open(target, '_blank', 'noopener'); }
+}
+async function authHeaders(){
+  try{
+    if(window.shopify && typeof window.shopify.idToken === 'function'){
+      const tok = await Promise.race([window.shopify.idToken(), new Promise((resolve) => setTimeout(resolve,3000))]);
+      if(tok) return { Authorization: 'Bearer ' + tok };
+    }
+  }catch{}
+  return {};
+}
+let isPro = false;
+let currentReport = null;
+let currentPage = 0;
+let cursors = [null];
+const fileLabels = { found:'Found', unrecognized:'Unrecognized', unavailable:'Unavailable', missing:'Missing' };
+
+function applySessionShop(shop){
+  if(!shop) return;
+  authenticatedShop = shop;
+  $('shop').value = shop;
+  $('shop').readOnly = true;
+  syncPricingLinks(derivePricingUrl(shop));
+  if($('intro')) $('intro').hidden = true;
+  if($('authStatus')) $('authStatus').innerHTML = ico('checkCircle', 'ico-xs') + 'Shopify Admin';
+  if($('shopHint')) $('shopHint').textContent = 'Linked to Shopify Admin. Each scan checks up to 50 products and 10 variants per product.';
+}
+function renderPlan(d){
+  if(d?.authenticated && d.shop) applySessionShop(d.shop);
+  if(!d?.authenticated || d.warning){
+    $('planPill').textContent = 'Plan unavailable. Check billing in Shopify Admin.';
+    return;
+  }
+  isPro = Boolean(d.is_pro);
+  if(d.managed_pricing_url) syncPricingLinks(d.managed_pricing_url);
+  $('planPill').innerHTML = 'Current plan · ' + esc(d.current_plan || (isPro ? 'Pro Plan' : 'Free Starter'));
+  $('cardFree').classList.toggle('active', !isPro);
+  $('cardPro').classList.toggle('active', isPro);
+  $('freeBadge').textContent = isPro ? '' : 'Current plan';
+  $('proBadge').textContent = isPro ? 'Current plan' : '7-day free trial';
+  $('upgradeTopBtn').innerHTML = (isPro ? 'Manage Pro plan' : 'Upgrade to Pro · $14/mo') + ico('external','ico-xs');
+  $('upgradeTopBtn').hidden = !authenticatedShop;
+  $('btnChoosePro').innerHTML = (isPro ? 'Manage active Pro plan' : 'Upgrade to Pro · $14/mo') + ico('external','ico-xs');
+  $('btnChooseFree').innerHTML = (isPro ? 'Downgrade to Free · $0/mo' : 'Manage Free Starter') + ico('external','ico-xs');
+  if(currentReport?.next_cursor) updatePages();
+}
+async function refreshBillingStatus(){
+  const headers = await authHeaders();
+  const target = authenticatedShop || $('shop').value;
+  const url = '/api/billing/status?shop=' + encodeURIComponent(target);
+  try{
+    let r = await fetch(url, { headers });
+    let d = r.ok ? await r.json() : null;
+    if((!r.ok || !d?.authenticated) && headers.Authorization){
+      r = await fetch(url, { headers: await authHeaders() });
+      d = r.ok ? await r.json() : null;
+    }
+    if(d?.authenticated || authenticatedShop || d?.warning) renderPlan(d);
+    return Boolean(d?.authenticated);
+  }catch{
+    if(authenticatedShop) renderPlan(null);
+    return false;
+  }
+}
+function setScanBusy(busy){
+  isScanning = busy;
+  const btn = $('scanBtn');
+  btn.disabled = busy;
+  $('shop').readOnly = busy || Boolean(authenticatedShop);
+  if($('sample')) $('sample').disabled = busy;
+  btn.setAttribute('aria-busy', String(busy));
+  btn.innerHTML = busy ? ico('spinner', 'ico spin') + 'Scanning catalog…' : ico('scan') + 'Scan catalog';
+  $('out').setAttribute('aria-busy',String(busy));
+  $('out').querySelectorAll?.('.pages button').forEach((button) => { button.disabled = busy; });
+}
+function safeHttpUrl(raw){
+  try {
+    const url = new URL(raw);
+    if(url.protocol === 'https:' && !url.username && !url.password && !url.port &&
+       /(^|\.)(cpsc\.gov|saferproducts\.gov|rappel\.conso\.gouv\.fr)$/i.test(url.hostname)) return url.href;
+  } catch {}
+  return '';
+}
+function sourceName(src) {
+  return ({
+    shopify_admin_graphql:'Shopify Admin GraphQL', products_json:'Public catalog',
+    sitemap_products_xml:'Product sitemap', demo:'Sample data', none:'No public catalog',
+    US_CPSC:'US CPSC', FR_RAPPELCONSO:'RappelConso',
+  })[src] || 'Storefront';
+}
+function note(title, description, tone=''){
+  return '<div class="note ' + tone + '"><strong>' + esc(title) + '</strong><p>' + esc(description) + '</p></div>';
+}
+function viewTable(headings, rows, name){
+  return '<div class="table" role="region" tabindex="0" aria-label="' + esc(name) + '">'
+    + '<table aria-label="' + esc(name) + '"><thead><tr>'
+    + headings.map((label) => '<th scope="col">' + esc(label) + '</th>').join('')
+    + '</tr></thead><tbody>'
+    + rows.map((row) => '<tr>' + row.map((value) => '<td>' + esc(value) + '</td>').join('') + '</tr>').join('')
+    + '</tbody></table></div>';
+}
+function disclosure(title, contents){
+  return '<details><summary>' + esc(title) + '</summary><div>' + contents + '</div></details>';
+}
+function renderAlerts(alerts){
+  return alerts.map((alert) => {
+    const official = safeHttpUrl(alert.official_url);
+    const label = sourceName(alert.recall_source) + ' · ' + (alert.recall_reference || 'Reference unavailable');
+    return '<article class="alert"><div class="bar"><strong>' + esc(alert.product_title || 'Product') + '</strong>'
+      + '<span class="warn">' + esc(alert.match_reason || 'Check details') + '</span></div>'
+      + '<p>' + esc(alert.recall_product || 'Review source details') + '</p><p>' + esc(label) + '</p>'
+      + (official ? '<a href="' + esc(official) + '" target="_blank" rel="noopener noreferrer">Read official notice ' + ico('external','ico-xs') + '</a>' : '')
+      + '</article>';
+  }).join('');
+}
+function renderCoverage(d, alerts){
+  const feeds = d.recall_sources || [];
+  const missing = feeds.filter((feed) => !feed.available || !feed.notices);
+  const reviewed = Number(d.global_recalls_checked) || 0;
+  let title = 'No overlaps in the sampled notices';
+  const hints = [];
+  if(alerts.length){
+    title = alerts.length + (alerts.length === 1 ? ' possible recall match' : ' possible recall matches');
+    hints.push('Compare the product, model and lot with each notice. A shared brand or SKU alone cannot confirm a recall.');
+  }else if(!reviewed){
+    title = 'Recall screening unavailable';
+    hints.push('No usable notices were returned. Try again later.');
+  }else{
+    hints.push('Only the sampled records were checked. Other notices may apply.');
+  }
+  if(missing.length){
+    hints.push('No usable notices from ' + missing.map((feed) => feed.name).join(' and ') + '.');
+    if(!alerts.length && reviewed) title = 'Partial recall screening';
+  }
+  if(d.products_with_barcodes === 0) hints.push('No product barcodes were available for comparison.');
+  else if(reviewed && feeds.length && !feeds.some((feed) => feed.with_barcodes)) hints.push('Only brand comparisons were possible. Sampled notices contained no usable barcodes.');
+  const sourceRows = feeds.map((feed) => [
+    feed.name, feed.available ? feed.notices : 'Unavailable', feed.available ? feed.with_barcodes : '—',
+    feed.fetched_at ? new Date(feed.fetched_at).toLocaleString() : 'Sample',
+  ]);
+  return note(title,hints.join(' '), alerts.length || missing.length || !reviewed || !d.products_with_barcodes ? 'caution' : '')
+    + renderAlerts(alerts)
+    + (feeds.length ? disclosure('Recall sources and coverage',
+        viewTable(['Source','Notices','With codes','Checked'],sourceRows,'Recall sources')
+        + '<p class="small">Up to 25 recent RappelConso entries and 15 CPSC notices from the past 180 days. Counts exclude records with no usable brand or identifier.</p>') : '');
+}
+function renderProducts(d){
+  if(!d.product_checks?.length) return '';
+  const rows = d.product_checks.map((row) => [
+    row.title, row.barcodes + '/' + row.variants + (row.more_variants ? '+' : ''), row.exportable ? 'Included' : 'Omitted', d.global_recalls_checked ? row.alerts : '—'
+  ]);
+  return disclosure('Product checks · ' + rows.length,
+    viewTable(['Product','Coded variants','Draft','Alerts'],rows,'Product results')
+    + '<p class="small">A plus sign means additional variants were outside this scan. Only public listings with usable links enter the draft.</p>');
+}
+function renderReadiness(d){
+  const points = d.score_breakdown;
+  if(!points) return '';
+  const rows = [
+    ['Public listings', d.products_for_export + '/' + d.products_scanned, points.listings + '/40'],
+    ['Products with barcodes', d.products_with_barcodes + '/' + d.products_scanned, points.identifiers + '/20'],
+    ['/llms.txt', fileLabels[d.llms_status], points.llms + '/25'],
+    ['/.well-known/ucp', fileLabels[d.ucp_status], points.ucp + '/15'],
+  ];
+  const next = [];
+  if(d.products_with_barcodes < d.products_scanned) next.push('Review missing variant barcodes in Shopify. Public storefronts may omit these values.');
+  if(d.products_for_export < d.products_scanned) next.push('Check which products should be published to the online store.');
+  if(!d.has_llms_txt) next.push('Check /llms.txt on your storefront and review the draft below before publishing.');
+  if(!d.has_ucp_manifest) next.push('If your store supports Universal Commerce Protocol, check the manifest at /.well-known/ucp.');
+  return disclosure('Data readiness score and next steps',
+    viewTable(['Signal','Result','Points'],rows,'Data readiness')
+    + '<p class="small">Our score measures signals we could verify. It cannot predict shopping rankings or product safety.</p>'
+    + (next.length ? '<ul class="guidance">' + next.map((item) => '<li>' + esc(item) + '</li>').join('') + '</ul>' : ''));
+}
+function renderDraft(d){
+  if(!lastLlms) return note('No public links to export','Review which products are published to the online store before creating a draft.','caution');
+  return '<div class="index-box"><div class="bar"><h3>llms.txt draft</h3><div class="row">'
+    + '<button class="btn btn-sm" onclick="copyLlms(this)">' + ico('copy','ico-xs') + 'Copy</button>'
+    + '<button class="btn btn-sm" onclick="downloadLlms()">' + ico('download','ico-xs') + 'Save llms.txt</button></div></div>'
+    + '<p>Review these links and merge this batch with any existing file before publishing.</p>'
+    + '<pre tabindex="0" aria-label="Generated llms.txt">' + esc(lastLlms) + '</pre></div>';
+}
+function metric(label, value, detail, tone=''){
+  return '<div class="cell"><span class="small">' + esc(label) + '</span><strong class="' + tone + '">' + esc(value) + '</strong>' + detail + '</div>';
+}
+function renderReport(d){
+  const total = Number(d.products_scanned) || 0;
+  const checked = Number(d.global_recalls_checked) || 0;
+  const alerts = d.recall_alerts || [];
+  const domain = d.store_domain || $('shop').value;
+  const page = d.authenticated_admin ? ' · Batch ' + (currentPage + 1) : '';
+  const timestamp = d.scanned_at ? ' · ' + new Date(d.scanned_at).toLocaleString() : '';
+  const heading = (d.sample ? 'Sample report · ' : '') + domain;
+  const start = '<div class="report"><div class="bar report-top"><div><h2>' + esc(heading) + '</h2><p class="small">' +
+    esc(sourceName(d.catalog_source) + page + timestamp) + '</p></div>';
+  if(!total){
+    return start + '</div>' + note('No products to check',d.authenticated_admin ?
+      'No products were returned for this batch. Try the first page again.' :
+      'We could not read a public product feed or sitemap. Check the URL, then try again or open the app in Shopify Admin. No screening was performed.','caution') + '</div>';
+  }
+  const score = Math.max(0,Math.min(100,Number(d.ai_shopping_geo_score) || 0));
+  const meter = '<span class="meter" aria-hidden="true"><i style="--percentage:' + score + '%"></i></span>';
+  return start + '<button class="btn btn-sm" onclick="saveReport()">' + ico('download','ico-xs') + 'Save report</button></div>'
+    + (d.sample ? '<p class="small">Fictional products and notices. No store was scanned.</p>' : '')
+    + '<div class="kpi">' + metric('Data readiness',score + '/100',meter,'good')
+    + metric('Products',total,'<span class="number">' + (Number(d.products_with_barcodes) || 0) + ' with codes</span>')
+    + metric('Notices',checked,'<span class="number">Sampled</span>')
+    + metric('Possible matches',checked ? alerts.length : '—','<span class="number">' + (alerts.length ? 'Review below' : checked ? 'In this sample' : 'Unavailable') + '</span>',alerts.length ? 'warn' : '')
+    + '</div>' + renderCoverage(d,alerts) + renderProducts(d) + renderReadiness(d)
+    + renderDraft(d) + '<div class="bar pages"></div></div>';
+}
+
+async function copyLlms(btn){
+  if(!lastLlms) return;
+  let copied = false;
+  try{
+    if(navigator.clipboard && typeof navigator.clipboard.writeText === 'function'){
+      await navigator.clipboard.writeText(lastLlms);
+      copied = true;
+    }
+  }catch{}
+  if(!copied){
+    try{
+      const ta = document.createElement('textarea');
+      ta.value = lastLlms;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try { copied = document.execCommand('copy'); } finally { ta.remove(); btn?.focus(); }
+    }catch{}
+  }
+  if(copied){
+    showToast('Copied /llms.txt to clipboard', 'ok');
+    if(btn){
+      btn.innerHTML = ico('check', 'ico-xs') + '<span>Copied</span>';
+      clearTimeout(btn._copyTimer);
+      btn._copyTimer = setTimeout(() => { btn.innerHTML = ico('copy', 'ico-xs') + '<span>Copy</span>'; }, 1800);
+    }
+  }else{
+    showToast('Clipboard access blocked — copy from preview below', 'error');
+  }
+}
+function updatePages(){
+  const nav = $('out').querySelector?.('.pages');
+  if(!nav || !currentReport?.authenticated_admin || (!currentPage && !currentReport.next_cursor)) return;
+  const previous = currentPage > 0 ? '<button class="btn btn-sm" onclick="runScan(currentPage-1)">Previous batch</button>' : '';
+  const next = currentReport.next_cursor ? isPro ?
+    '<button class="btn btn-sm" onclick="runScan(currentPage+1)">Next batch ' + ico('arrow') + '</button>' :
+    '<a href="#billingCard">Continue with Pro</a>' : '';
+  nav.innerHTML = previous + '<span class="small">Batch ' + (currentPage + 1) + ' · Save each batch separately</span>' + next;
+}
+function showReport(data, page){
+  currentReport = data;
+  currentPage = page;
+  cursors = page === 0 ? [null] : cursors.slice(0, page + 1);
+  if(data.next_cursor) cursors.push(data.next_cursor);
+  lastLlms = data.generated_llms_txt || '';
+  $('out').innerHTML = renderReport(data);
+  updatePages();
+  if($('intro')) $('intro').hidden = true;
+  $('out').focus?.({preventScroll:true});
+  $('out').querySelector?.('.report-top')?.scrollIntoView({block:'nearest'});
+}
+function showSample(){
+  if(isScanning || authenticatedShop) return;
+  $('shop').removeAttribute('aria-invalid');
+  showReport(demo,0);
+  showToast('Sample report opened','ok');
+}
+function handleScanSubmit(ev){
+  ev.preventDefault();
+  runScan();
+}
+async function runScan(page=0){
+  if(isScanning) return;
+  const shop = authenticatedShop || $('shop').value.trim();
+  const out = $('out');
+  if(!shop){
+    $('shop').setAttribute('aria-invalid','true');
+    $('shop').focus?.();
+    showToast('Enter a store domain to scan','error');
+    return;
+  }
+  const cursor = cursors[page];
+  if(page && !cursor) return;
+  $('shop').removeAttribute('aria-invalid');
+  const preserve = currentReport && currentReport.authenticated_admin && currentReport.store_domain === shop;
+  if(!preserve) {
+    currentReport = null;
+    lastLlms = '';
+    out.innerHTML = '<div class="skel-wrap" role="status">Reading products and checking recall sources…<span class="skel"></span><span class="skel"></span></div>';
+  }
+  setScanBusy(true);
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(),30000);
+  try{
+    const headers = await authHeaders();
+    const query = encodeURIComponent(shop) + (cursor ? '&after=' + encodeURIComponent(cursor) : '');
+    const r = await fetch('/api/scan?shop=' + query, { headers, signal: controller.signal });
+    const d = await r.json().catch(() => null);
+    if(!r.ok || !d) throw new Error(d?.error || 'The server could not complete this scan. Try again.');
+    if(authenticatedShop && d.store_domain && d.store_domain !== authenticatedShop) throw new Error('Reopen this app in the correct Shopify store.');
+    if(authenticatedShop && d.authenticated_admin === false) throw new Error('The Admin session ended. Reopen the app in Shopify to check private products.');
+    if(d.authenticated_admin && d.store_domain) applySessionShop(d.store_domain);
+    showReport(d,page);
+    const total = Number(d.products_scanned);
+    const alerts = d.recall_alerts?.length || 0;
+    if(!total) showToast('No products to check','info');
+    else if(alerts) showToast(alerts + (alerts === 1 ? ' possible match' : ' possible matches') + ' to review','info');
+    else showToast(total + (total === 1 ? ' product checked' : ' products checked'), 'ok');
+  }catch(err){
+    const message = err.name === 'AbortError' ? 'The scan timed out. Please retry.' : err.message || 'Check your connection and try again.';
+    if(!preserve) {
+      out.innerHTML = note('Catalog scan failed',message,'problem');
+      if($('intro')) $('intro').hidden = Boolean(authenticatedShop);
+    }
+    if(/invalid public/i.test(message)) {
+      $('shop').setAttribute('aria-invalid','true');
+      $('shop').focus?.();
+    }
+    showToast(message,'error');
+  }finally{
+    clearTimeout(timeout);
+    setScanBusy(false);
+  }
+}
+function downloadFile(name, content, type){
+  if(!content) return;
+  const file = URL.createObjectURL(new Blob([content], {type}));
+  const a = document.createElement('a');
+  a.href = file;
+  a.download = name;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(file), 2000);
+  showToast('Download started · ' + name, 'ok');
+}
+function downloadLlms(){
+  downloadFile('llms.txt', lastLlms, 'text/plain;charset=utf-8');
+}
+function saveReport(){
+  const { next_cursor, ...report } = currentReport;
+  const filename = report.sample ? 'sample-scan' : report.store_domain + '-scan-' + (currentPage+1);
+  downloadFile(filename + '.json',JSON.stringify(report,null,2),'application/json');
+}
+async function pingEmbeddedSession(){
+  try{
+    const autoRes = await fetch('/api/session-check');
+    if(autoRes.ok) {
+      const d = await autoRes.json();
+      if(d.shop) { applySessionShop(d.shop); return true; }
+    }
+  }catch{}
+  const headers = await authHeaders();
+  if(!headers.Authorization) return false;
+  try {
+    const r = await fetch('/api/session-check', { headers });
+    if(r.ok) {
+      const d = await r.json();
+      if(d.shop) { applySessionShop(d.shop); return true; }
+    }
+  }catch{}
+  return false;
+}
+window.addEventListener('DOMContentLoaded', async () => {
+  const art = document.querySelector('.art');
+  const motion = matchMedia('(prefers-reduced-motion: no-preference) and (pointer:fine)');
+  art.addEventListener('pointermove', (event) => {
+    if(!motion.matches) return;
+    const area = art.getBoundingClientRect();
+    const position = (event.clientY - area.top) / area.height - .5;
+    art.style.setProperty('--scan-y',(position*50).toFixed(1) + 'px');
+    art.style.setProperty('--lift',(-position*6).toFixed(1) + 'px');
+  });
+  art.addEventListener('pointerleave', () => { art.style.removeProperty('--scan-y');art.style.removeProperty('--lift'); });
+  $('shop').addEventListener('input', () => {
+    $('shop').removeAttribute('aria-invalid');
+    if(!authenticatedShop && !isScanning && $('out').innerHTML){
+      $('out').innerHTML = '';
+      currentReport = null;
+      lastLlms = '';
+      $('intro').hidden = false;
+    }
+  });
+  const params = new URLSearchParams(location.search);
+  const embedded = params.has('host') || params.has('embedded') || params.has('id_token');
+  if(embedded){
+    $('authStatus').textContent = 'Checking session…';
+    if(await pingEmbeddedSession()){ refreshBillingStatus(); runScan(); return; }
+  }
+  if(await refreshBillingStatus()){ runScan(); return; }
+  if(embedded) setTimeout(async () => {
+    if(await pingEmbeddedSession()){ refreshBillingStatus(); runScan(); return; }
+    $('authStatus').textContent = 'Public storefront';
+    $('shopHint').textContent = 'Session unavailable. Reopen in Shopify Admin to check private barcodes.';
+  },1000);
+});
+`;
