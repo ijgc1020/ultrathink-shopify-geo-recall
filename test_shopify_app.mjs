@@ -85,6 +85,10 @@ assert.equal(appResp.headers.get('referrer-policy'), 'strict-origin-when-cross-o
 const html = await appResp.text();
 assert(html.includes(`name="shopify-api-key" content="${API_KEY}"`));
 assert(html.includes('cdn.shopify.com/shopifycloud/app-bridge.js'));
+const publicRootHtml = await (await call('/')).text();
+assert(publicRootHtml.includes(`name="shopify-api-key" content="${API_KEY}"`));
+assert(!publicRootHtml.includes('cdn.shopify.com/shopifycloud/app-bridge.js'), 'Public standalone root without Shopify context must omit App Bridge Next');
+assert((await (await call('/app')).text()).includes('cdn.shopify.com/shopifycloud/app-bridge.js'), 'Application URL /app must keep App Bridge script');
 assert(html.includes("await fetch('/api/session-check')"));
 assert(html.includes('https://eurocompliancestudio.com/privacy'));
 assert(html.includes('(!r.ok || !d?.authenticated) && headers.Authorization'));

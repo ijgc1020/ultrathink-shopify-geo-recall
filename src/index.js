@@ -190,11 +190,11 @@ async function resolveAdminSession(request, env) {
 const APP_HTML_MEMO = new Map();
 const HTML_ENC = new TextEncoder();
 
-function renderAppHtmlBytes(clientId, defaultShop = '', managedPricingUrl = buildManagedPricingUrl(defaultShop), appHandle = DEFAULT_APP_HANDLE) {
-  const key = `${clientId}|${defaultShop}|${managedPricingUrl}|${appHandle}`;
+function renderAppHtmlBytes(clientId, defaultShop = '', managedPricingUrl = buildManagedPricingUrl(defaultShop), appHandle = DEFAULT_APP_HANDLE, includeAppBridge = true) {
+  const key = `${clientId}|${defaultShop}|${managedPricingUrl}|${appHandle}|${includeAppBridge ? '1' : '0'}`;
   let bytes = APP_HTML_MEMO.get(key);
   if (bytes) return bytes;
-  const html = renderAppHtml(clientId, defaultShop, managedPricingUrl, appHandle);
+  const html = renderAppHtml(clientId, defaultShop, managedPricingUrl, appHandle, includeAppBridge);
   bytes = HTML_ENC.encode(html);
   if (APP_HTML_MEMO.size >= 64) APP_HTML_MEMO.delete(APP_HTML_MEMO.keys().next().value);
   APP_HTML_MEMO.set(key, bytes);
@@ -259,7 +259,8 @@ export default {
       }
       const safeDefault = /^[a-z0-9.-]+$/i.test(shopParam) ? shopParam : '';
       const managedPricingUrl = buildManagedPricingUrl(shopParam, appHandle);
-      return new Response(renderAppHtmlBytes(clientId, safeDefault, managedPricingUrl, appHandle), {
+      const includeAppBridge = path !== '/' || Boolean(shopParam || hasEmbedded || url.searchParams.has('host'));
+      return new Response(renderAppHtmlBytes(clientId, safeDefault, managedPricingUrl, appHandle, includeAppBridge), {
         headers: {
           'content-type': 'text/html; charset=utf-8',
           'cache-control': 'private, no-store',
