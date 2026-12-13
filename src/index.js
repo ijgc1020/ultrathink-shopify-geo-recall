@@ -219,14 +219,15 @@ export default {
         rev_share_under_1m: '0%',
       });
     }
-    if (path === '/demo.mp4' && (request.method === 'GET' || request.method === 'HEAD')) {
+    if ((path === '/demo.mp4' || path === '/walkthrough-1.7.mp4') && (request.method === 'GET' || request.method === 'HEAD')) {
+      const walkthrough = path === '/walkthrough-1.7.mp4';
       return proxyStaticAsset(request, ctx, {
-        cacheUrl: `${url.origin}/demo.mp4`,
-        sourceUrl: DEMO_MP4_SOURCE,
+        cacheUrl: url.origin + path,
+        sourceUrl: walkthrough ? PROOF_RAW_BASE + 'walkthrough-1.7.mp4' : DEMO_MP4_SOURCE,
         contentType: 'video/mp4',
         cacheControl: 'public, max-age=86400, stale-while-revalidate=86400',
         acceptRanges: true,
-        contentDisposition: 'inline; filename="ultrathink-shopify-demo.mp4"',
+        contentDisposition: walkthrough ? 'inline; filename="GEO-Recall-Shield-1.7.0.mp4"' : 'inline; filename="ultrathink-shopify-demo.mp4"',
         fallbackStatus: 502,
         errorMessage: 'Demo video unavailable',
       });

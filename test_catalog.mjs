@@ -200,3 +200,31 @@ test('Admin page continuation verifies plan, shop binding, cursor and storefront
   assert.doesNotMatch(data.generated_llms_txt,/Private|12\.99/);
   assert.equal(data.authenticated_admin,true);
 });
+
+test('new sample walkthrough keeps the review video separate and supports seeking',async t=>{
+  const paths=[];
+  t.mock.method(globalThis,'fetch',async (url,opts)=>{
+    paths.push(new URL(url).pathname.split('/').pop());
+    if(opts.headers.range) {
+      assert.equal(opts.headers.range,'bytes=0-3');
+      return new Response('part',{status:206,headers:{'content-range':'bytes 0-3/100'}});
+    }
+    return new Response(null,{headers:{'content-length':'100'}});
+  });
+  const get = (path,opts) => worker.fetch(new Request('https://app.example'+path,opts),{},{});
+  const page=await (await get('/')).text();
+  assert.match(page,/href="\/walkthrough-1\.7\.mp4"/);
+  assert.doesNotMatch(page,/<video\b/);
+  for(const url of ['/walkthrough-1.7.mp4','/demo.mp4']) {
+    const head = await get(url,{method:'HEAD'});
+    assert.equal(head.status,200);
+    assert.equal(head.headers.get('content-type'),'video/mp4');
+    assert.equal(head.headers.get('accept-ranges'),'bytes');
+    assert.equal(head.body,null);
+  }
+  const part=await get('/walkthrough-1.7.mp4',{headers:{range:'bytes=0-3'}});
+  assert.equal(part.status,206);
+  assert.equal(part.headers.get('content-range'),'bytes 0-3/100');
+  assert.equal(await part.text(),'part');
+  assert.deepEqual(paths,['walkthrough-1.7.mp4','demo_screencast.mp4','walkthrough-1.7.mp4']);
+});

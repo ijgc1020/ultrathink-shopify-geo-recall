@@ -157,6 +157,7 @@ export function renderAppHtml(clientId, defaultShop, pricingUrl, appHandle) {
   <footer class="bar foot">
     <span class="row">${uiIcon('lock','ico-xs')}Scans leave your storefront unchanged.</span>
     <nav class="group" aria-label="Resources">
+      <a href="/walkthrough-1.7.mp4" target="_blank" rel="noopener noreferrer" aria-label="Watch sample · 37s, silent report walkthrough in a new tab">Watch sample · 37s</a>
       <a href="https://eurocompliancestudio.com/privacy" target="_blank" rel="noopener noreferrer">Privacy</a>
       <a href="https://eurocompliancestudio.com/terms" target="_blank" rel="noopener noreferrer">Terms</a>
       <a href="https://eurocompliancestudio.com/studio" target="_blank" rel="noopener noreferrer">EuroCompliance Studio</a>
