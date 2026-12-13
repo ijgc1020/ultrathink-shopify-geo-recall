@@ -459,7 +459,7 @@ window.addEventListener('DOMContentLoaded', async () => {
   if(await refreshBillingStatus()){ runScan(); return; }
   if(embedded) setTimeout(async () => {
     if(await pingEmbeddedSession()){ refreshBillingStatus(); runScan(); return; }
-    $('authStatus').textContent = 'Public storefront';
+    $('authStatus').innerHTML = ico('globe', 'ico-xs') + 'Public storefront';
     $('shopHint').textContent = 'Session unavailable. Reopen in Shopify Admin to check private barcodes.';
   },1000);
 });

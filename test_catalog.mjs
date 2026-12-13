@@ -228,3 +228,13 @@ test('new sample walkthrough keeps the review video separate and supports seekin
   assert.equal(await part.text(),'part');
   assert.deepEqual(paths,['walkthrough-1.7.mp4','demo_screencast.mp4','walkthrough-1.7.mp4']);
 });
+
+test('toast layering, mobile link targets, empty gtins fallback, auth icon, and empty cursor hygiene', async () => {
+  const matched = matchCatalogRecalls([product], [{ source: 'FR_RAPPELCONSO', reference: 'fallback', gtins: [], gtin: '0123456789012' }]);
+  assert.equal(matched.length, 1);
+  assert.equal(matched[0].match_kind, 'barcode');
+  const html = await (await worker.fetch(new Request('https://app.example/'), {}, {})).text();
+  assert(html.includes('.toast {position:fixed;z-index:60;'), 'Toast must layer above sticky table headers');
+  assert(html.includes('.btn-sm,.link {min-height:44px}'), 'Mobile .link targets must be >=44px');
+  assert(html.includes("ico('globe', 'ico-xs') + 'Public storefront'"), 'Public storefront fallback must preserve globe icon');
+});

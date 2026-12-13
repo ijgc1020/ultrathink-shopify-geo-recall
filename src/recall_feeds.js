@@ -126,7 +126,7 @@ export async function fetchDirectGlobalRecalls(ctx) {
 
 export function matchCatalogRecalls(products, recalls) {
   const notices = (recalls || []).map((record) => ({
-    record, brand: usableBrand(record.brand), codes: identifiers(record.gtins || [record.gtin]),
+    record, brand: usableBrand(record.brand), codes: identifiers((Array.isArray(record.gtins) && record.gtins.length) ? record.gtins : [record.gtin]),
   }));
   const matches = [];
   for (const [index, product] of (products || []).entries()) {

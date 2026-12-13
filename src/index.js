@@ -305,7 +305,7 @@ export default {
         const session = await resolveAdminSession(request, env);
         if (session?.error) return json({ error: session.error }, 401);
         const shopTarget = session?.shop || url.searchParams.get('shop') || 'colourpop.com';
-        const after = url.searchParams.get('after');
+        const after = url.searchParams.get('after') || null;
         if (after) {
           if (!session?.accessToken) return json({ error: 'Open Shopify Admin to load another page.' }, 401);
           if (after.length > 2048) return json({ error: 'Invalid catalog page.' }, 400);

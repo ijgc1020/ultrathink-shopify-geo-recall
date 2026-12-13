@@ -139,7 +139,7 @@ pre {border-radius:8px;background:var(--well);padding:16px;max-height:240px;over
 .plan li svg {color:var(--accent);margin-top:4px}
 .plan .btn {align-self:flex-start}
 .foot {padding-top:20px;border-top:1px solid var(--line);color:var(--muted)}
-.toast {position:fixed;left:50%;bottom:max(24px,env(safe-area-inset-bottom));display:flex;align-items:center;gap:8px;padding:12px 16px;max-width:min(440px,calc(100% - 32px));width:max-content;border-radius:8px;border:1px solid var(--rim);background:var(--paper);box-shadow:0 8px 36px #0006;opacity:0;transform:translate(-50%,8px);pointer-events:none;transition:opacity .18s var(--ease),transform .18s var(--ease);font-size:14px}
+.toast {position:fixed;z-index:60;left:50%;bottom:max(24px,env(safe-area-inset-bottom));display:flex;align-items:center;gap:8px;padding:12px 16px;max-width:min(440px,calc(100% - 32px));width:max-content;border-radius:8px;border:1px solid var(--rim);background:var(--paper);box-shadow:0 8px 36px #0006;opacity:0;transform:translate(-50%,8px);pointer-events:none;transition:opacity .18s var(--ease),transform .18s var(--ease);font-size:14px}
 .toast.show {opacity:1;transform:translate(-50%,0)}
 .toast.ok svg {color:var(--accent)}
 .toast.error svg {color:var(--err)}
@@ -185,7 +185,7 @@ pre {border-radius:8px;background:var(--well);padding:16px;max-height:240px;over
  th,td {padding:8px 4px}
  .billing {padding:28px 0}
  .plan .btn {align-self:stretch}
- .btn-sm {min-height:44px}
+ .btn-sm,.link {min-height:44px}
  .toast {bottom:16px}
 }
 @media (max-width:380px) {
