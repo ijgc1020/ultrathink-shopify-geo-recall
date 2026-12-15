@@ -158,12 +158,16 @@ function sourceName(src) {
 function note(title, description, tone=''){
   return '<div class="note ' + tone + '"><strong>' + esc(title) + '</strong><p>' + esc(description) + '</p></div>';
 }
-function viewTable(headings, rows, name){
-  return '<div class="table" role="region" tabindex="0" aria-label="' + esc(name) + '">'
+function viewTable(headings, rows, name, stacked = false){
+  const cell = (value, index) => {
+    const label = stacked && index ? '<span class="coverage-label" aria-hidden="true">' + esc(headings[index]) + '</span>' : '';
+    return '<td>' + label + esc(value) + '</td>';
+  };
+  return '<div class="table' + (stacked ? ' coverage-table' : '') + '" role="region" tabindex="0" aria-label="' + esc(name) + '">'
     + '<table aria-label="' + esc(name) + '"><thead><tr>'
     + headings.map((label) => '<th scope="col">' + esc(label) + '</th>').join('')
     + '</tr></thead><tbody>'
-    + rows.map((row) => '<tr>' + row.map((value) => '<td>' + esc(value) + '</td>').join('') + '</tr>').join('')
+    + rows.map((row) => '<tr>' + row.map(cell).join('') + '</tr>').join('')
     + '</tbody></table></div>';
 }
 function disclosure(title, contents){
@@ -196,7 +200,10 @@ function renderCoverage(d, alerts){
     hints.push('Only the sampled records were checked. Other notices may apply.');
   }
   if(missing.length){
-    hints.push('No usable notices from ' + missing.map((feed) => feed.name).join(' and ') + '.');
+    const unavailable = missing.filter(feed => !feed.available).map(feed => feed.name);
+    const empty = missing.filter(feed => feed.available).map(feed => feed.name);
+    if(unavailable.length) hints.push('Could not load ' + unavailable.join(' and ') + '. Retry later.');
+    if(empty.length) hints.push('No usable notices from ' + empty.join(' and ') + '.');
     if(!alerts.length && reviewed) title = 'Partial recall screening';
   }
   if(d.products_with_barcodes === 0) hints.push('No product barcodes were available for comparison.');
@@ -208,7 +215,7 @@ function renderCoverage(d, alerts){
   return note(title,hints.join(' '), alerts.length || missing.length || !reviewed || !d.products_with_barcodes ? 'caution' : '')
     + renderAlerts(alerts)
     + (feeds.length ? disclosure('Recall sources and coverage',
-        viewTable(['Source','Notices','With codes','Checked'],sourceRows,'Recall sources')
+        viewTable(['Source','Notices','With codes','Checked'],sourceRows,'Recall sources',true)
         + '<p class="small">Up to 25 recent RappelConso entries and 15 CPSC notices from the past 180 days. Counts exclude records with no usable brand or identifier.</p>') : '');
 }
 function renderProducts(d){

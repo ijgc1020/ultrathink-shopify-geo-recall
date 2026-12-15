@@ -224,3 +224,18 @@ test('public snapshot returns normalized feed records and marks missing sources'
   const c=await browser();
   assert.match(c.csvReview(c.parseMerchantProducts(csv),data),/Barcode match/);
 });
+
+test('source table distinguishes empty results from outages and keeps labels for small screens', async () => {
+  const c=await browser();
+  const sample=c.parseMerchantProducts('Handle,Title\nsample,Cup');
+  const feed={name:'CPSC',available:false,notices:0,with_barcodes:0};
+  const display=()=>c.csvReview(sample,{records:[notice],sources:[...snapshot.sources,feed]});
+  assert.match(display(),/Partial recall screening/);
+  assert.match(display(),/Could not load CPSC/);
+  assert.match(display(),/coverage-table/);
+  assert.match(display(),/coverage-label/);
+  assert.match(display(),/Unavailable/);
+  feed.available=true;
+  assert.match(display(),/No usable notices from CPSC/);
+  assert.doesNotMatch(display(),/Could not load CPSC/);
+});

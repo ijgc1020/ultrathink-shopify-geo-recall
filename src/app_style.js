@@ -122,6 +122,8 @@ th {font-size:13px;color:var(--muted)}
 tr:hover td {background:rgba(255,255,255,.035)}
 .table {max-height:320px;overflow:auto;scrollbar-color:var(--rim) var(--sheet)}
 .table thead {position:sticky;top:0;background:var(--sheet);z-index:1}
+.coverage-label {display:none}
+.coverage-table {overflow-wrap:normal}
 .guidance {padding-left:20px;margin:8px 0;color:var(--muted)}
 .guidance li+li {margin-top:8px}
 .index-box {margin-top:24px}
@@ -189,6 +191,15 @@ pre {border-radius:8px;background:var(--well);padding:16px;max-height:240px;over
  .note,.alert {padding:12px}
  .number,th,td {font-size:13px}
  th,td {padding:8px 4px}
+ .coverage-table {max-height:none}
+ .coverage-table :is(table,tbody) {display:block}
+ .coverage-table thead {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+ .coverage-table tr {display:grid;grid-template-columns:1fr 1fr;gap:6px 12px;padding:12px 0;border-top:1px solid var(--line)}
+ .coverage-table td {text-align:left;padding:0;border:0}
+ .coverage-table td:first-child,.coverage-table td:last-child {grid-column:1/-1}
+ .coverage-table td:first-child {font-size:15px;font-weight:600}
+ .coverage-label {display:block;color:var(--muted)}
+ .coverage-table td:last-child .coverage-label {display:inline-block;margin-right:8px}
  .billing {padding:28px 0}
  .plan .btn {align-self:stretch}
  .btn-sm,.link {min-height:44px}

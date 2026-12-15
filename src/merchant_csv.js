@@ -83,7 +83,7 @@ function csvReview({products,omitted,invalidCodes}, {records,sources}){
   const invalid = invalidCodes ? note('Check barcode formatting','Unrecognized barcodes excluded: ' + invalidCodes + '. Preserve leading zeros in the original Shopify export.','caution') : '';
   return '<div class="report"><div class="bar report-top"><h2>Local CSV review</h2>'
     + '<button class="btn btn-sm" type="button" onclick="clearLocalReport()">Clear review</button></div>'
-    + '<p>' + products.length + (products.length === 1 ? ' product' : ' products') + ' · ' + coded + ' with barcodes · '
+    + '<p>' + products.length + (products.length === 1 ? ' product' : ' products') + ' · ' + coded + ' with a barcode · '
     + records.length + (records.length === 1 ? ' sampled notice' : ' sampled notices') + '</p>'
     + '<p class="small">Record numbers include the header as record 1. Matches refer to the first record for each product. No store was queried.</p>'
     + limited + invalid + renderCoverage(coverage,alerts) + '</div>';

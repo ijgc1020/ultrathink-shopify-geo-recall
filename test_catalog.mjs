@@ -48,11 +48,12 @@ test('RappelConso reads every first field, never the lot or date, and tracks eac
 
 test('US product UPC fields and manufacturer-only notices are distinct', async (t) => {
   const { recallSnapshot } = await import('./src/recall_feeds.js?us-normalization');
+  const RecallDate = new Date().toISOString();
   t.mock.method(globalThis, 'fetch', async (url) => url.includes('economie.gouv.fr') ?
     mockResponse({ results: [] }) : mockResponse([
-      { Products: [{ UPC: '0123456789012' }], RecallNumber: 77 },
-      { Manufacturers: [{ Name: 'Sample Shop' }] },
-      { Products: [{ UPC: null }], Manufacturers: [{ Name: 'unknown' }] },
+      { RecallDate, Products: [{ UPC: '0123456789012' }], RecallNumber: 77 },
+      { RecallDate, Manufacturers: [{ Name: 'Sample Shop' }] },
+      { RecallDate, Products: [{ UPC: null }], Manufacturers: [{ Name: 'unknown' }] },
     ]));
   const { records, sources } = await recallSnapshot();
   assert.equal(sources[1].notices, 2);
@@ -241,4 +242,64 @@ test('toast layering, mobile link targets, empty gtins fallback, auth icon, and 
   assert(html.includes('.toast {position:fixed;z-index:60;'), 'Toast must layer above sticky table headers');
   assert(html.includes('.btn-sm,.link {min-height:44px}'), 'Mobile .link targets must be >=44px');
   assert(html.includes("ico('globe', 'ico-xs') + 'Public storefront'"), 'Public storefront fallback must preserve globe icon');
+});
+
+test('CPSC uses official ProductUPCs, including later codes and the most recent 15 usable notices', async t => {
+  const { recallSnapshot } = await import('./src/recall_feeds.js?current-us-upc');
+  const now = Date.parse('2026-12-14T12:00:00Z');
+  t.mock.method(Date,'now',()=>now);
+  const row = age => ({
+    RecallID: 1000 + age, RecallDate: new Date(now - age * 86400000).toISOString(),
+    Products: [{ UPC:'0123456789012' }], ProductUPCs: [{ UPC: '12345678' }, { UPC: '0123456789012' }],
+  });
+  const items = [row(181), row(-1), ...Array.from({ length: 20 }, (_,i) => row(20 - i)), {
+    ...row(0), Products: [{ Name: 'Bottle' }], ProductUPCs: [{ UPC: '23456789' }, { UPC: '0123456789012' }],
+  }];
+  t.mock.method(globalThis, 'fetch', async url => url.includes('saferproducts.gov') ? mockResponse(items) : unavailable());
+  const { sources, records } = await recallSnapshot();
+  assert.equal(sources[1].available,true);
+  assert.equal(sources[1].notices,15);
+  assert.equal(sources[1].with_barcodes,15);
+  assert.equal(records[0].reference,'1000');
+  assert.equal(records.at(-1).reference,'1014');
+  assert.deepEqual(records[0].gtins,['23456789','0123456789012']);
+  assert.deepEqual(records[1].gtins,['12345678','0123456789012']);
+  assert.equal(matchCatalogRecalls([product], [records[0]])[0].match_kind,'barcode');
+});
+
+test('a CPSC error inside HTTP 200 counts as unavailable, unlike a real empty set', async t => {
+  const errorRow={ RecallID:0, RecallNumber:null, RecallDate:null, Products:[], Manufacturers:[],
+    Title:'Error retrieving Recalls: The underlying provider failed on Open.' };
+  const cases = [
+    [mockResponse([errorRow]),false],
+    [mockResponse([{...errorRow,RecallID:90,RecallDate:new Date().toISOString(),Products:[{UPC:'12345678'}]}]),false],
+    [mockResponse([{Products:[{UPC:'12345678'}]}]),false],
+    [mockResponse([{Products:[{UPC:'12345678'}],RecallDate:'not-a-date'}]),false],
+    [mockResponse([{Products:[],RecallDate:new Date().toISOString(),partial:true}]),false],
+    [new Response('[]',{status:206}),false],
+    [mockResponse([]),true],
+  ];
+  let current;
+  t.mock.method(globalThis,'fetch',async url=>url.includes('saferproducts.gov') ? current : mockResponse({results:[recent]}));
+  for (const [i,[response,available]] of cases.entries()) {
+    current=response;
+    const { recallSnapshot } = await import('./src/recall_feeds.js?provider-status-'+i);
+    const data=await recallSnapshot();
+    assert.equal(data.sources[1].available,available);
+    assert.equal(data.sources[1].notices,0);
+    assert.equal(data.records.length,1);
+    assert.equal(data.records[0].source,'FR_RAPPELCONSO');
+  }
+});
+
+test('French partial results and structured errors do not count as usable notices', async t => {
+  let current;
+  t.mock.method(globalThis,'fetch',async url=>url.includes('economie.gouv.fr') ? mockResponse(current) : unavailable());
+  for (const [i,payload] of [{partial:true,results:[recent]},{errors:{reason:'incomplete'},results:[recent]},{results:[],total_count:1}].entries()) {
+    current=payload;
+    const { recallSnapshot } = await import('./src/recall_feeds.js?fr-status-'+i);
+    const data=await recallSnapshot();
+    assert.equal(data.sources[0].available,false);
+    assert.equal(data.records.length,0);
+  }
 });

@@ -214,7 +214,7 @@ export default {
       return json({
         status: 'ok',
         app: 'ultrathink-shopify-geo-recall',
-        version: '1.8.0',
+        version: '1.8.1',
         domain: 'app.eurocompliancestudio.com',
         secret_configured: Boolean(String(env?.SHOPIFY_API_SECRET || '').trim()),
         billing_usd: env?.PRO_PRICE_USD || '14.00',

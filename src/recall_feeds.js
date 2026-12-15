@@ -12,8 +12,14 @@ const TIMEOUT_MS = 5000;
 const DAY_MS = 86_400_000;
 const memory = new Map();
 
+function invalidRow(value) {
+  return !value || typeof value !== 'object' || Array.isArray(value) || value.partial || value.error ||
+    (value.errors && (!Array.isArray(value.errors) || value.errors.length));
+}
+
 function parseFrench(data) {
-  if (!Array.isArray(data?.results)) throw new Error('Unexpected RappelConso format');
+  if (invalidRow(data) || !Array.isArray(data.results) || data.results.some(invalidRow) ||
+      (data.total_count > 0 && !data.results.length)) throw new Error('Unexpected RappelConso format');
   return data.results.slice(0, 25).map((record) => {
     // Only field one identifies the product. The remaining fields can include numeric lot codes and dates.
     const rows = record.identification_produits || [];
@@ -26,10 +32,26 @@ function parseFrench(data) {
     };
   });
 }
-function parseAmerican(data) {
-  if (!Array.isArray(data)) throw new Error('Unexpected CPSC format');
-  return data.slice(0, 15).map((record) => {
-    const gtins = matcher.identifiers((record.Products || []).map((product) => product.UPC));
+function parseAmerican(data, now) {
+  // The API can return HTTP 200 with a single error message masquerading as a recall.
+  if (!Array.isArray(data) || data.some(record => invalidRow(record) ||
+      (!record.RecallNumber && record.RecallID === 0) || /^\s*error retrieving recalls?\b/i.test(record.Title) ||
+      ![record.ProductUPCs, record.Products, record.Manufacturers].some(Array.isArray) ||
+      [record.ProductUPCs, record.Products, record.Manufacturers].some(field => field != null && !Array.isArray(field)))) {
+    throw new Error('Unexpected CPSC format');
+  }
+  const today = Math.floor(now / DAY_MS) * DAY_MS;
+  const recent = data.filter(record => {
+    if (typeof record.RecallDate !== 'string') throw new Error('Missing CPSC date');
+    const published = Date.parse(record.RecallDate);
+    if (!Number.isFinite(published)) throw new Error('Invalid CPSC date');
+    return published >= today - 180 * DAY_MS && published < today + DAY_MS;
+  });
+  recent.sort((a, b) => Date.parse(b.RecallDate) - Date.parse(a.RecallDate));
+  return recent.map((record) => {
+    // Current CPSC responses store UPCs separately. Keep legacy per-product UPCs too.
+    const codes = [...(record.ProductUPCs || []), ...(record.Products || [])];
+    const gtins = matcher.identifiers(codes.map((product) => product?.UPC));
     return {
       source: 'US_CPSC', reference: String(record.RecallNumber || record.RecallID || ''),
       brand: record.Manufacturers?.[0]?.Name || '', product: record.Title || record.Products?.[0]?.Name || '',
@@ -44,7 +66,7 @@ const feeds = [
     url: () => 'https://data.economie.gouv.fr/api/explore/v2.1/catalog/datasets/rappelconso-v2-gtin-espaces/records?limit=25&order_by=date_publication%20desc',
   },
   {
-    source: 'US_CPSC', name: 'CPSC', parse: parseAmerican,
+    source: 'US_CPSC', name: 'CPSC', parse: parseAmerican, limit: 15,
     url: (now) => 'https://www.saferproducts.gov/RestWebServices/Recall?format=json&RecallDateStart=' + new Date(now - 180 * DAY_MS).toISOString().slice(0, 10),
   },
 ];
@@ -60,7 +82,7 @@ async function readFeed(feed, ctx) {
   if (memo && now - memo.fetched_at < (memo.available ? MEMORY_TTL_MS : RETRY_MS)) return memo;
 
   const cache = globalThis.caches?.default;
-  const key = new Request('https://cache.ultrathink.internal/recalls-v3/' + feed.source);
+  const key = new Request('https://cache.ultrathink.internal/recalls-v4/' + feed.source);
   if (cache) {
     try {
       const item = await cache.match(key);
@@ -77,12 +99,12 @@ async function readFeed(feed, ctx) {
       headers: { accept: 'application/json', 'user-agent': 'UltrathinkShopifyApp/2.0' },
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
-    if (!response.ok) {
+    if (response.status !== 200 || response.headers.has('content-range')) {
       response.body?.cancel().catch(() => {});
       return remember(snapshot);
     }
-    const rows = feed.parse(await response.json());
-    snapshot.rows = rows.filter((record) => record.gtins.length || matcher.usableBrand(record.brand));
+    const rows = feed.parse(await response.json(), now);
+    snapshot.rows = rows.filter((record) => record.gtins.length || matcher.usableBrand(record.brand)).slice(0, feed.limit);
     snapshot.available = true;
   } catch { return remember(snapshot); }
 
