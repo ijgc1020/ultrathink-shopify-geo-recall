@@ -10,6 +10,8 @@ const EDGE_TTL_SEC = 1800;
 const RETRY_MS = 30_000;
 const TIMEOUT_MS = 5000;
 const DAY_MS = 86_400_000;
+const CPSC_LOOKBACK_MS = 180 * DAY_MS;
+const utcDay = (time) => new Date(time).toISOString().slice(0, 10);
 const memory = new Map();
 
 function invalidRow(value) {
@@ -45,7 +47,7 @@ function parseAmerican(data, now) {
     if (typeof record.RecallDate !== 'string') throw new Error('Missing CPSC date');
     const published = Date.parse(record.RecallDate);
     if (!Number.isFinite(published)) throw new Error('Invalid CPSC date');
-    return published >= today - 180 * DAY_MS && published < today + DAY_MS;
+    return published >= today - CPSC_LOOKBACK_MS && published < today + DAY_MS;
   });
   recent.sort((a, b) => Date.parse(b.RecallDate) - Date.parse(a.RecallDate));
   return recent.map((record) => {
@@ -67,7 +69,9 @@ const feeds = [
   },
   {
     source: 'US_CPSC', name: 'CPSC', parse: parseAmerican, limit: 15,
-    url: (now) => 'https://www.saferproducts.gov/RestWebServices/Recall?format=json&RecallDateStart=' + new Date(now - 180 * DAY_MS).toISOString().slice(0, 10),
+    // Open-ended requests can return a provider error wrapped in HTTP 200.
+    url: (now) => 'https://www.saferproducts.gov/RestWebServices/Recall?format=json' +
+      '&RecallDateStart=' + utcDay(now - CPSC_LOOKBACK_MS) + '&RecallDateEnd=' + utcDay(now),
   },
 ];
 

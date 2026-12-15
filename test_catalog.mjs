@@ -244,6 +244,26 @@ test('toast layering, mobile link targets, empty gtins fallback, auth icon, and 
   assert(html.includes("ico('globe', 'ico-xs') + 'Public storefront'"), 'Public storefront fallback must preserve globe icon');
 });
 
+test('CPSC requests bound both dates to the same UTC clock across leap-day midnight', async t => {
+  let now, requested;
+  t.mock.method(Date, 'now', () => now);
+  t.mock.method(globalThis, 'fetch', async url => {
+    if (!url.includes('saferproducts.gov')) return unavailable();
+    requested = url;
+    return mockResponse([]);
+  });
+  for (const [instant, start, end] of [
+    ['2024-02-29T23:59:59.999Z', '2023-09-02', '2024-02-29'],
+    ['2024-03-01T00:00:00.000Z', '2023-09-03', '2024-03-01'],
+  ]) {
+    now = Date.parse(instant);
+    const { recallSnapshot } = await import('./src/recall_feeds.js?bounds-' + end);
+    await recallSnapshot();
+    assert.equal(requested, 'https://www.saferproducts.gov/RestWebServices/Recall?format=json' +
+      '&RecallDateStart=' + start + '&RecallDateEnd=' + end);
+  }
+});
+
 test('CPSC uses official ProductUPCs, including later codes and the most recent 15 usable notices', async t => {
   const { recallSnapshot } = await import('./src/recall_feeds.js?current-us-upc');
   const now = Date.parse('2026-12-14T12:00:00Z');
