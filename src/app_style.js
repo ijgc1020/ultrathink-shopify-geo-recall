@@ -77,6 +77,12 @@ dialog .btn {min-width:0;flex:auto}
 .rail {display:flex;margin-top:20px;gap:20px;align-items:center;justify-content:space-between;border-top:1px solid var(--line);padding-top:16px}
 .rail p {font-size:14px;color:var(--muted)}
 .rail .link {flex:none}
+#csvReview {margin-top:4px}
+#csvReview p {line-height:1.5;max-width:70ch}
+#csvReview p + p {margin-top:6px}
+#chooseCsv,.recovery {margin-top:14px}
+#chooseCsv {max-width:100%;white-space:normal}
+.recovery a {text-align:center}
 .sources {display:flex;gap:12px;align-items:center}
 .sources svg {color:var(--accent)}
 .report {margin-top:24px;animation:enter .28s var(--ease)}

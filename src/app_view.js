@@ -1,3 +1,5 @@
+import { createRecallMatcher } from './recall_matcher.js';
+import { merchantCsvClient } from './merchant_csv.js';
 import { DEFAULT_APP_HANDLE, buildScanReport } from './recall_geo.js';
 import { appStyle } from './app_style.js';
 import { appClient } from './app_client.js';
@@ -73,6 +75,17 @@ function sampleScan() {
   }), scanned_at: null, sample: true };
 }
 
+const csvPanel = `
+      <details id="csvReview">
+        <summary>Check a Shopify CSV on this device</summary>
+        <div>
+          <p>Choose a UTF-8 product export with Title and Handle or URL handle columns. Include vendor, barcode and SKU for better matching.</p>
+          <p class="small">Your file stays in this tab. We download a public sample of recall notices to compare the first 25 products and up to 10 coded variants each. No store login required.</p>
+          <input type="file" accept=".csv,text/csv" hidden id="localProducts" onchange="checkLocalCsv(this)" />
+          <button type="button" class="btn btn-sm" id="chooseCsv" onclick="document.getElementById('localProducts').click()">Choose CSV and check locally · 2 MB max</button>
+        </div>
+      </details>`;
+
 export function renderAppHtml(clientId, defaultShop, pricingUrl, appHandle, includeAppBridge = true) {
   const safeAppHandle = String(appHandle || DEFAULT_APP_HANDLE).trim().replace(/[^a-z0-9-]/gi, '') || DEFAULT_APP_HANDLE;
   const safeClientId = String(clientId || '').replace(/"/g, '&quot;');
@@ -118,6 +131,7 @@ export function renderAppHtml(clientId, defaultShop, pricingUrl, appHandle, incl
         <div class="sources">${uiIcon('shield')}<p>Up to 25 public products. We check recent notices from RappelConso in France and the US CPSC.</p></div>
         <button type="button" class="link" id="sample" onclick="showSample()">Try a sample report ${uiIcon('arrow')}</button>
       </div>
+      ${includeAppBridge ? '' : csvPanel}
       <div id="out" role="region" aria-label="Catalog report" tabindex="-1"></div>
       <a hidden id="upgradeTopBtn" class="link" href="${safePricingHref}" target="_top" onclick="openManagedPricing(event)">Upgrade to Pro · $14/mo</a>
       <div id="billingMsg" class="inline-notice" role="status"></div>
@@ -182,6 +196,8 @@ const APP_HANDLE = ${safeInlineJson(safeAppHandle)};
 const ICONS = ${safeInlineJson(UI_ICON_PATHS)};
 let managedPricingUrl = ${safeInlineJson(pricingUrl)};
 const demo = ${safeInlineJson(sampleScan())};
+${includeAppBridge ? '' : `const csvMatcher = (${createRecallMatcher.toString()})();
+${merchantCsvClient}`}
 ${appClient}
 </script>
 </body></html>`;

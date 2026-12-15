@@ -1,0 +1,226 @@
+/** Worker and rendered-client checks. No real store, account, or network required. */
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import worker from './src/index.js';
+import { sealTokenCookie } from './src/shopify_crypto.js';
+import { matchCatalogRecalls } from './src/recall_feeds.js';
+
+const origin = 'https://app.example';
+const scan = '/api/scan?shop=fixture.example';
+const call = (path = scan, env = {}, headers) => worker.fetch(new Request(origin + path, {headers}), env, {});
+const failed = (status = 503) => new Response(null, {status});
+const product = {handle:'blue',title:'Blue bottle'};
+const barcode = '0123456789012';
+const notice = {source:'FR_RAPPELCONSO',reference:'demo',brand:'All bottles',gtins:[barcode],product:'Bottle recall'};
+const snapshot = {records:[notice],sources:[{name:'RappelConso',available:true,notices:1,with_barcodes:1}]};
+const csv = '\uFEFFHandle,Title,Vendor,Variant Barcode,Variant SKU\r\n'
+  + 'private-item,"Private ""product"", red\nedition",Company,0123456789012,\r\n'
+  + 'private-item,,,,12345678\r\nnext,Bottle,All bottles,,\r\n';
+
+test('missing store and expired Admin first-page session do not request a public catalog', async t => {
+  let count = 0;
+  t.mock.method(globalThis,'fetch',async () => {count++;return failed();});
+  assert.equal((await call('/api/scan')).status,400);
+  assert.equal((await call(scan+'&scope=admin')).status,401);
+  assert.equal(count,0);
+});
+
+test('Admin failure is 503, bound to the signed shop and without fallback', async t => {
+  const env={SHOPIFY_API_SECRET:crypto.randomUUID()};
+  const shop='fixture.myshopify.com';
+  const now=Math.floor(Date.now()/1000);
+  const sealed=await sealTokenCookie({shop,accessToken:'fixture',iat:now,exp:now+60},env.SHOPIFY_API_SECRET);
+  const calls=[];
+  t.mock.method(globalThis,'fetch',async url=>{ calls.push(new URL(url).hostname);return failed(); });
+  const response=await call(scan+'&scope=admin',env,{cookie:'ut_shopify_sess='+encodeURIComponent(sealed)});
+  assert.equal(response.status,503);
+  assert.equal((await response.json()).code,'ADMIN_CATALOG_UNAVAILABLE');
+  assert.deepEqual(calls,[shop]);
+});
+
+test('denial, rate limiting, malformed data, transport errors and partial gateway responses fail closed', async t => {
+  let response;
+  const calls=[];
+  t.mock.method(globalThis,'fetch',async url=>{calls.push(new URL(url).pathname);return response();});
+  for(response of [()=>failed(401),()=>failed(403),()=>failed(429),()=>failed(503),()=>{throw Error('offline');},
+    ()=>Response.json({products:[]},{status:206}),()=>Response.json({products:[],partial:true}),
+    ()=>Response.json({products:[product]},{headers:{'Content-Range':'bytes 0-10/40'}}),
+    ...[[null],null,{},[{},false]].map(variants=>()=>Response.json({products:[{...product,variants}]})),
+    ()=>new Response('<html>Denied</html>'),()=>Response.json({products:[{}]}),()=>Response.json({error:'timeout',products:[]}),()=>Response.json({})]){
+    calls.length=0;
+    const r=await call();
+    const result=await r.json();
+    assert.equal(r.status,503);
+    assert.equal(r.headers.get('cache-control'),'no-store');
+    assert.equal(result.screening_performed,false);
+    assert.equal(result.ai_shopping_geo_score,null);
+    assert.equal(result.recall_alerts_count,null);
+    assert.equal(result.global_recalls_checked,0);
+    assert.deepEqual(calls,['/products.json']);
+  }
+});
+
+test('a verified empty storefront is 200, distinct from an unavailable scan',async t=>{
+  let count=0;
+  t.mock.method(globalThis,'fetch', async()=>{count++;return Response.json({products:[]});});
+  const r=await call();
+  const d=await r.json();
+  assert.equal(r.status,200);
+  assert.equal(d.catalog_status,'empty');
+  assert.equal(d.ai_shopping_geo_score,null);
+  assert.equal(d.recall_alerts_count,null);
+  assert.equal(d.screening_performed,false);
+  assert.equal(count,1);
+});
+
+test('Shopify product sitemap discovery follows same-store entries and bounds coverage', async t=>{
+  const seen=[];
+  const index='<sitemapindex><sitemap><loc>https://other.example/sitemap_products_2.xml</loc></sitemap>'
+    + '<sitemap><loc>https://fixture.example/sitemap_products_3.xml?from=1&amp;to=20</loc></sitemap></sitemapindex>';
+  const loc='<url><loc>https://fixture.example/products/blue</loc><image:title>Blue &amp; green</image:title></url>';
+  t.mock.method(globalThis,'fetch',async raw=>{
+    const u=new URL(raw);
+    seen.push(u.hostname+u.pathname+u.search);
+    if(u.pathname==='/sitemap.xml')return new Response(index);
+    if(u.pathname==='/sitemap_products_3.xml')return new Response('<urlset>'+loc+loc+'<url><loc>https://other.example/products/excluded</loc></url></urlset>');
+    return failed(404);
+  });
+  const d=await (await call()).json();
+  assert.equal(d.catalog_status,'partial');
+  assert.equal(d.catalog_source,'sitemap_products_xml');
+  assert.equal(d.products_scanned,1);
+  assert.equal(d.product_checks[0].title,'Blue & green');
+  assert.ok(seen.includes('fixture.example/sitemap_products_3.xml?from=1&to=20'));
+  assert.equal(seen.some(x=>x.startsWith('other.example')),false);
+});
+
+test('malformed product rows make partial coverage visible',async t=>{
+  t.mock.method(globalThis,'fetch',async url=>url.includes('/products.json') ?
+    Response.json({products:[{},product]}) : failed());
+  const d=await (await call()).json();
+  assert.equal(d.catalog_status,'partial');
+  assert.equal(d.skipped_products,1);
+  assert.equal(d.products_scanned,1);
+});
+
+test('empty upstream snapshots do not declare negative results',async t=>{
+  t.mock.method(globalThis,'fetch',async()=>failed());
+  const r=await call('/api/recall-snapshot');
+  assert.equal(r.status,503);
+  assert.equal((await r.json()).code,'RECALL_SOURCES_UNAVAILABLE');
+});
+
+async function browser(request){
+  const html=await (await call('/')).text();
+  const script=html.split('<script>')[1].split('</script>')[0];
+  const elements=new Map();
+  function el(id) {
+    if(!elements.has(id))elements.set(id,{value:'fixture.example',innerHTML:'',setAttribute(){},removeAttribute(){},
+      classList:{add(){},remove(){}},focus(){}});
+    return elements.get(id);
+  }
+  const init=new Function('document','window','fetch','setTimeout','clearTimeout',script+
+    '\nreturn {parseMerchantProducts,csvMatcher,csvReview,checkLocalCsv,clearLocalReport,runScan};');
+  return {...init({getElementById:el},{addEventListener(){}},request,()=>1,()=>{}),el};
+}
+
+test('local file controls stay out of App Bridge pages',async()=>{
+  assert.match(await (await call('/')).text(),/id="localProducts"/);
+  assert.doesNotMatch(await (await call('/app')).text(),/id="localProducts"|function parseMerchantProducts/);
+});
+
+test('rendered standalone client parses legacy and current Shopify CSV formats and shares the matcher',async()=>{
+  const c=await browser();
+  const {products}=c.parseMerchantProducts(csv);
+  assert.equal(products.length,2);
+  assert.equal(products[0].variants.length,2);
+  assert.equal(products[0].variants[0].barcode,barcode);
+  assert.equal(products[0].title,'Private "product", red\nedition');
+  assert.deepEqual(c.csvMatcher.matchCatalogRecalls(products,snapshot.records),matchCatalogRecalls(products,snapshot.records));
+  assert.deepEqual(matchCatalogRecalls(products,snapshot.records).map(x=>x.match_kind),['barcode','brand']);
+  const modern=c.parseMerchantProducts('URL handle,Title,SKU,Barcode\nfirst,Blue,0123456789012,123\n');
+  assert.equal(modern.invalidCodes,1);
+  assert.equal(c.csvMatcher.matchCatalogRecalls(modern.products,snapshot.records)[0].match_kind,'sku');
+});
+
+test('CSV vendor conflicts are rejected without echoing private names, missing vendors can be filled',async()=>{
+  const c=await browser();
+  const header='Handle,Title,Vendor\n';
+  assert.throws(()=>c.parseMerchantProducts(header+'abc,Bottle,OneBrand\nabc,Bottle,OtherBrand'),
+    /^Error: Conflicting vendors for the same handle in CSV record 3\.$/);
+  const {products}=c.parseMerchantProducts(header+'abc,Bottle,\nabc,,All bottles\nabc,,');
+  assert.equal(products[0].vendor,'All bottles');
+  assert.equal(c.csvMatcher.matchCatalogRecalls(products,snapshot.records)[0].match_kind,'brand');
+});
+
+test('CSV caps and malformed exports are explicit',async()=>{
+  const c=await browser();
+  for(const bad of ['Title,Vendor\nA,B','Handle,Title\nx,"open','Handle,Title\nx,B,y','Handle,Title,Title\nx,A,B','Handle,Title\nx,A\nx,B','Handle,Title\n,No handle']){
+    assert.throws(()=>c.parseMerchantProducts(bad));
+  }
+  const many='Handle,Title,Barcode\n'+Array.from({length:30},(_,i)=>'p'+i+',Name,12345678').join('\n');
+  const sample=c.parseMerchantProducts(many);
+  assert.equal(sample.products.length,25);
+  assert.equal(sample.omitted,5);
+  assert.match(c.csvReview(sample,snapshot),/Partial CSV sample/);
+  const manyVariants=c.parseMerchantProducts('Handle,Title,Barcode\n'+'p,B,12345678\n'.repeat(12));
+  assert.equal(manyVariants.products[0].variants.length,10);
+  assert.equal(manyVariants.omitted,2);
+});
+
+test('public denial provides working recovery, CSV data never leaves the page or appears in its review',async()=>{
+  const calls=[];
+  const c=await browser(async(url,opts)=>{
+    if(url.startsWith('/api/scan'))return Response.json({error:'Unavailable',catalog_status:'unavailable',code:'PUBLIC_CATALOG_RESTRICTED'},{status:503});
+    calls.push([url,opts]);
+    return Response.json(snapshot);
+  });
+  await c.runScan();
+  const out=c.el('out');
+  assert.match(out.innerHTML,/Storefront access restricted/);
+  assert.match(out.innerHTML,/apps\.shopify\.com\/ultrathink-geo-recall-shield/);
+  assert.match(out.innerHTML,/openLocalCsv/);
+  const input={files:[new Blob([csv])],value:'sensitive.csv'};
+  await c.checkLocalCsv(input);
+  assert.equal(input.value,'');
+  assert.equal(calls.length,1);
+  const [[url,opts]]=calls;
+  assert.equal(url,'/api/recall-snapshot');
+  assert.equal(opts.credentials,'omit');
+  assert.equal(opts.referrerPolicy,'no-referrer');
+  assert.equal(opts.body,undefined);
+  assert.equal(opts.headers,undefined);
+  assert.match(out.innerHTML,/2 possible recall matches/);
+  assert.match(out.innerHTML,/CSV record 2/);
+  assert.doesNotMatch(out.innerHTML,/private-item|Private|0123456789012|sensitive\.csv|Save report/);
+  c.clearLocalReport();
+  assert.equal(out.innerHTML,'');
+});
+
+test('oversize files and upstream recall outages cannot yield an all-clear',async()=>{
+  let requests=0;
+  const c=await browser(async()=>{requests++;return failed();});
+  await c.checkLocalCsv({files:[{size:2097153}]});
+  assert.equal(requests,0);
+  await c.checkLocalCsv({files:[new Blob([csv])]});
+  assert.equal(requests,1);
+  assert.match(c.el('out').innerHTML,/CSV review unavailable/);
+  assert.doesNotMatch(c.el('out').innerHTML,/No overlaps/);
+});
+
+test('public snapshot returns normalized feed records and marks missing sources',async t=>{
+  const future=Date.now()+3600000;
+  t.mock.method(Date,'now',()=>future);
+  t.mock.method(globalThis,'fetch',async url=>url.includes('economie.gouv.fr') ?
+    Response.json({results:[{numero_fiche:'fixture',identification_produits:[barcode+'$lot 3'],libelle:'Bottle'}]}) : failed());
+  const response=await call('/api/recall-snapshot');
+  assert.equal(response.status,200);
+  assert.equal(response.headers.get('cache-control'),'no-store');
+  const data=await response.json();
+  assert.equal(data.records[0].gtin,barcode);
+  assert.equal(data.sources[0].notices,1);
+  assert.equal(data.sources[1].available,false);
+  assert.equal(Object.hasOwn(data,'products'),false);
+  const c=await browser();
+  assert.match(c.csvReview(c.parseMerchantProducts(csv),data),/Barcode match/);
+});

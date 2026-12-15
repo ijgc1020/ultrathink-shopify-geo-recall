@@ -134,10 +134,11 @@ test('public sample stays capped, partial coverage and invalid metadata remain v
 });
 
 test('public redirects stay on valid public HTTPS domains and stop at the redirect limit', async (t) => {
-  let hops=0;
+  let hops=0, redirectProduct=true;
   t.mock.method(globalThis,'fetch',async(url) => {
     const parsed=new URL(url);
     if(parsed.hostname!==domain) throw new Error('Unexpected destination');
+    if(parsed.pathname==='/products.json' && !redirectProduct) return mockResponse({products:[product]});
     if(parsed.pathname==='/products.json') return Response.redirect('https://internal.lan/list');
     if(parsed.pathname==='/llms.txt') { hops++; return Response.redirect(url); }
     return unavailable();
@@ -145,6 +146,9 @@ test('public redirects stay on valid public HTTPS domains and stop at the redire
   const d=await scanShopifyStore('https://' + domain + '/shop');
   assert.equal(d.catalog_source,'none');
   assert.equal(d.llms_status,'unavailable');
+  assert.equal(hops,0, 'No optional source calls after catalog failure');
+  redirectProduct=false;
+  assert.equal((await scanShopifyStore(domain)).llms_status,'unavailable');
   assert.equal(hops,4);
   for (const host of ['0x7f.0x0.0x0.0x1','127.0.0.1','a.lan','example.com\n']) assert.throws(()=>sanitizeStoreDomain(host));
 });

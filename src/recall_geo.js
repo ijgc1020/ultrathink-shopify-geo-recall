@@ -176,13 +176,18 @@ async function fetchAdminPage(shop, accessToken, apiVersion, after = null) {
     body: JSON.stringify({ query: ADMIN_PRODUCTS_QUERY, variables: { after } }),
     signal: AbortSignal.timeout(ADMIN_GRAPHQL_TIMEOUT_MS),
   });
-  if (!response.ok) {
+  if (response.status !== 200) {
     cancelBody(response);
     throw new Error('Shopify Admin could not load products');
   }
   const data = await response.json();
   const connection = data?.data?.products;
-  if (data.errors?.length || !Array.isArray(connection?.edges)) throw new Error('Incomplete Shopify catalog response');
+  if (data.partial || data.error || (data.errors && (!Array.isArray(data.errors) || data.errors.length)) ||
+      !Array.isArray(connection?.edges) || connection.edges.some(({ node }) =>
+        typeof node?.title !== 'string' || !node.title.trim() || typeof node.handle !== 'string' || !node.handle.trim() ||
+        !Array.isArray(node.variants?.edges) || node.variants.edges.some(({ node: v }) => !validVariant(v)))) {
+    throw new Error('Incomplete Shopify catalog response');
+  }
   const products = connection.edges.map(({ node }) => ({
     id: node.id, handle: node.handle, title: node.title, vendor: node.vendor || '',
     status: node.status, publicListing: Boolean(node.onlineStoreUrl && node.status === 'ACTIVE'),
@@ -193,7 +198,7 @@ async function fetchAdminPage(shop, accessToken, apiVersion, after = null) {
     })),
   }));
   const nextCursor = connection.pageInfo?.hasNextPage ? connection.pageInfo.endCursor : null;
-  return { products, nextCursor, catalogSource: 'shopify_admin_graphql', prodStatus: 0 };
+  return { products, nextCursor, catalogSource: 'shopify_admin_graphql', prodStatus: response.status };
 }
 
 export async function fetchAdminProducts(shop, accessToken, apiVersion = DEFAULT_API_VERSION) {
@@ -255,19 +260,72 @@ async function readBoundedText(resp, maxBytes) {
   return DEC.decode(merged);
 }
 
-/** Parse Shopify product handles from sitemap_products_1.xml when /products.json is disabled or bot-walled. */
-function parseProductsFromSitemap(xml) {
+const PUBLIC_PRODUCT_LIMIT = 25;
+const XML_ACCEPT = 'application/xml,text/xml';
+const DENIED = new Set([401, 403, 429, 451]);
+
+function storeLocation(block, domain) {
+  const loc = block.match(/<loc>\s*([^<]+?)\s*<\/loc>/i)?.[1];
+  if (!loc) return null;
+  try {
+    const url = new URL(loc.replace(/&amp;/g, '&'));
+    if (url.protocol !== 'https:' || url.port || url.username || url.password) return null;
+    if (url.hostname.replace(/^www\./, '') !== domain.replace(/^www\./, '')) return null;
+    return url;
+  } catch { return null; }
+}
+
+/** Follow only a product sitemap advertised by the same storefront. Keep bounded queries intact. */
+function productSitemapPath(xml, domain) {
+  for (const [, block] of xml.matchAll(/<sitemap>([\s\S]*?)<\/sitemap>/gi)) {
+    const url = storeLocation(block, domain);
+    if (url && /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?sitemap_products_\d+\.xml$/i.test(url.pathname) && url.search.length <= 512) {
+      return url.pathname + url.search;
+    }
+  }
+  return null;
+}
+
+function parseProductsFromSitemap(xml, domain) {
+  const seen = new Set();
   const out = [];
-  for (const m of String(xml || '').matchAll(/<url>([\s\S]*?)<\/url>/g)) {
-    const blk = m[1];
-    const pm = (blk.match(/<loc>([^<]+)<\/loc>/i)?.[1] || '').match(/\/products\/([^/?#]+)/i);
-    if (!pm) continue;
-    const handle = pm[1];
-    const title = blk.match(/<image:title>([\s\S]*?)<\/image:title>/i)?.[1]?.replace(/<!\[CDATA\[|\]\]>/g, '').trim() || '';
+  for (const [, block] of xml.matchAll(/<url>([\s\S]*?)<\/url>/gi)) {
+    const url = storeLocation(block, domain);
+    const path = url?.pathname.match(/\/products\/([^/]+)\/?$/i);
+    if (!path) continue;
+    let handle;
+    try { handle = decodeURIComponent(path[1]); } catch { continue; }
+    if (!publishable({ handle }) || seen.has(handle)) continue;
+    seen.add(handle);
+    const title = block.match(/<image:title>([\s\S]*?)<\/image:title>/i)?.[1]
+      ?.replace(/<!\[CDATA\[|\]\]>/g, '').replace(/&amp;/g, '&').trim().slice(0, 512);
     out.push({ id: handle, handle, title: title || handle.replace(/-/g, ' '), vendor: '', variants: [] });
     if (out.length >= MAX_SITEMAP_PRODUCTS) break;
   }
   return out;
+}
+
+async function sitemapCatalog(domain, prodStatus) {
+  const index = await getPublicFile(domain, '/sitemap.xml', XML_ACCEPT).catch(() => null);
+  let path = '/sitemap_products_1.xml';
+  let products = [];
+  if (index?.ok) {
+    const xml = await readBoundedText(index, MAX_SITEMAP_BYTES).catch(() => '');
+    products = parseProductsFromSitemap(xml, domain);
+    path = productSitemapPath(xml, domain);
+  } else {
+    cancelBody(index);
+    if (![404, 410].includes(index?.status)) return null;
+  }
+  if (!products.length && path) {
+    const sitemap = await getPublicFile(domain, path, XML_ACCEPT).catch(() => null);
+    if (!sitemap?.ok) {
+      cancelBody(sitemap);
+      return null;
+    }
+    products = parseProductsFromSitemap(await readBoundedText(sitemap, MAX_SITEMAP_BYTES).catch(() => ''), domain);
+  }
+  return products.length ? { products, catalogSource: 'sitemap_products_xml', prodStatus } : null;
 }
 
 /** Storefront redirects may move between a custom domain and a Shopify domain. Revalidate every hop. */
@@ -288,36 +346,50 @@ async function getPublicFile(domain, path, accept) {
   return null;
 }
 
+function validVariant(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function validProduct(product) {
+  return typeof product?.title === 'string' && product.title.trim() &&
+    typeof product.handle === 'string' && product.handle.trim() &&
+    (product.variants === undefined || (Array.isArray(product.variants) && product.variants.every(validVariant)));
+}
+
 async function fetchCatalog(domain, options) {
   if (options.accessToken) {
     try {
       return await fetchAdminPage(domain, options.accessToken, options.apiVersion || DEFAULT_API_VERSION, options.after);
     } catch {
       // A public fallback would look like a completed admin scan while hiding variants and barcodes.
-      throw new Error('Shopify Admin could not load this catalog. Reopen the app in Shopify and try again.');
+      throw Object.assign(new Error('Shopify Admin could not load this catalog. Reopen the app in Shopify and try again.'), {
+        code: 'ADMIN_CATALOG_UNAVAILABLE',
+      });
     }
   }
-  const response = await getPublicFile(domain, '/products.json?limit=25', 'application/json').catch(() => null);
+  const response = await getPublicFile(domain, '/products.json?limit=' + PUBLIC_PRODUCT_LIMIT, 'application/json').catch(() => null);
   const prodStatus = response?.status || 0;
-  if (response?.ok) {
+  if (prodStatus === 200 && !response.headers.has('content-range')) {
     try {
       const payload = JSON.parse(await readBoundedText(response, MAX_CATALOG_BYTES));
-      const products = Array.isArray(payload?.products) ? payload.products : [];
-      const sample = products.filter((p) => p && typeof p.title === 'string' && typeof p.handle === 'string')
-        .slice(0, 25).map((p) => ({
-          id: p.id, handle: p.handle, title: p.title.slice(0, 512), vendor: String(p.vendor || '').slice(0, 256),
-          variants: Array.isArray(p.variants) ? p.variants.filter(Boolean) : [],
-        }));
-      if (sample.length) return { products: sample, catalogSource: 'products_json', prodStatus };
-    } catch { /* Retry the public product sitemap when JSON is missing or unreadable. */ }
+      if (!payload?.error && !payload?.errors && !payload?.partial && Array.isArray(payload?.products)) {
+        const rows = payload.products.slice(0, PUBLIC_PRODUCT_LIMIT);
+        const products = rows.filter(validProduct)
+          .map((p) => ({
+            id: p.id, handle: p.handle, title: p.title.slice(0, 512), vendor: String(p.vendor || '').slice(0, 256),
+            variants: p.variants || [],
+          }));
+        if (products.length || !rows.length) {
+          return { products, catalogSource: 'products_json', prodStatus, skipped: rows.length - products.length };
+        }
+      }
+    } catch { /* An unreadable feed cannot be counted as an empty catalog. */ }
   } else cancelBody(response);
-
-  const sitemap = await getPublicFile(domain, '/sitemap_products_1.xml', 'text/xml,application/xml').catch(() => null);
-  if (sitemap?.ok) {
-    const xml = await readBoundedText(sitemap, MAX_SITEMAP_BYTES).catch(() => '');
-    const products = parseProductsFromSitemap(xml);
-    if (products.length) return { products, catalogSource: 'sitemap_products_xml', prodStatus };
-  } else cancelBody(sitemap);
+  // An explicit denial or rate limit ends public discovery. Never probe another path on denial.
+  if ([404, 410].includes(prodStatus)) {
+    const sitemap = await sitemapCatalog(domain, prodStatus);
+    if (sitemap) return sitemap;
+  }
   return { products: [], catalogSource: 'none', prodStatus };
 }
 
@@ -342,18 +414,35 @@ function validUcp(text) {
 
 export async function scanShopifyStore(rawDomain, options = {}, ctx = null) {
   const domain = sanitizeStoreDomain(rawDomain);
-  const [llms, ucp, { records, sources }, { products, catalogSource, prodStatus, nextCursor }] = await Promise.all([
+  const catalog = await fetchCatalog(domain, options);
+  if (catalog.catalogSource === 'none') {
+    const denied = DENIED.has(catalog.prodStatus);
+    return {
+      store_domain: domain, scanned_at: new Date().toISOString(), catalog_source: 'none',
+      products_http_status: catalog.prodStatus, catalog_status: 'unavailable', screening_performed: false,
+      code: denied ? 'PUBLIC_CATALOG_RESTRICTED' : 'PUBLIC_CATALOG_UNAVAILABLE',
+      error: denied ? 'The storefront declined the public catalog request. No products were screened.'
+        : 'The public catalog could not be loaded. No products were screened.',
+      products_scanned: 0, ai_shopping_geo_score: null, global_recalls_checked: 0,
+      recall_alerts_count: null, generated_llms_txt: '',
+      llms_status: 'unavailable', ucp_status: 'unavailable',
+    };
+  }
+  if (!catalog.products.length) {
+    const empty = buildScanReport({ domain, ...catalog, records: [], sources: [], llms: 'unavailable', ucp: 'unavailable' });
+    return { ...empty, ai_shopping_geo_score: null, score_breakdown: null, recall_alerts_count: null };
+  }
+  const [llms, ucp, { records, sources }] = await Promise.all([
     checkFile(domain, '/llms.txt', 'text/plain,text/markdown', MAX_LLMS_BYTES,
       (text) => /^#\s+\S/m.test(text.trim()) && !/<(?:html|!doctype|head|body)\b/i.test(text.slice(0, 400))),
     checkFile(domain, '/.well-known/ucp', 'application/json', MAX_MANIFEST_BYTES, validUcp),
     recallSnapshot(ctx),
-    fetchCatalog(domain, options),
   ]);
 
-  return buildScanReport({ domain, products, catalogSource, prodStatus, nextCursor, records, sources, llms, ucp });
+  return buildScanReport({ domain, ...catalog, records, sources, llms, ucp });
 }
 
-export function buildScanReport({ domain, products, catalogSource, prodStatus, nextCursor, records, sources, llms, ucp }) {
+export function buildScanReport({ domain, products, catalogSource, prodStatus, nextCursor, records, sources, llms, ucp, skipped = 0 }) {
   const alerts = matchCatalogRecalls(products, records);
   const rows = products.map((product, index) => ({
     title: product.title, exportable: publishable(product),
@@ -373,6 +462,8 @@ export function buildScanReport({ domain, products, catalogSource, prodStatus, n
     store_domain: domain, scanned_at: new Date().toISOString(),
     authenticated_admin: catalogSource === 'shopify_admin_graphql',
     catalog_source: catalogSource, products_http_status: prodStatus,
+    catalog_status: !rows.length ? 'empty' : skipped || catalogSource === 'sitemap_products_xml' ? 'partial' : 'available',
+    skipped_products: skipped, screening_performed: Boolean(rows.length && records.length),
     products_scanned: products.length, products_for_export: listed, products_with_barcodes: coded,
     product_checks: rows, next_cursor: nextCursor || null,
     has_llms_txt: llms === 'found', has_ucp_manifest: ucp === 'found',

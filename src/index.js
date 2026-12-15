@@ -1,3 +1,4 @@
+import { recallSnapshot } from './recall_feeds.js';
 import { renderAppHtml } from './app_view.js';
 /** Ultrathink GEO & Recall Shield — Production Cloudflare Worker Shopify App (0% Rev Share <$1M). */
 
@@ -213,6 +214,7 @@ export default {
       return json({
         status: 'ok',
         app: 'ultrathink-shopify-geo-recall',
+        version: '1.8.0',
         domain: 'app.eurocompliancestudio.com',
         secret_configured: Boolean(String(env?.SHOPIFY_API_SECRET || '').trim()),
         billing_usd: env?.PRO_PRICE_USD || '14.00',
@@ -301,11 +303,20 @@ export default {
       }
       return json(base);
     }
+    if (path === '/api/recall-snapshot' && request.method === 'GET') {
+      const snapshot = await recallSnapshot(ctx);
+      return snapshot.records.length ? json(snapshot) : json({
+        code: 'RECALL_SOURCES_UNAVAILABLE', error: 'No usable recall notices are available. Try again later.',
+      }, 503);
+    }
     if (path === '/api/scan' && request.method === 'GET') {
       try {
         const session = await resolveAdminSession(request, env);
         if (session?.error) return json({ error: session.error }, 401);
-        const shopTarget = session?.shop || url.searchParams.get('shop') || 'colourpop.com';
+        if (url.searchParams.get('scope') === 'admin' && !session?.accessToken) {
+          return json({ error: 'The Admin session ended. Reopen this app in Shopify.' }, 401);
+        }
+        const shopTarget = session?.shop || url.searchParams.get('shop') || '';
         const after = url.searchParams.get('after') || null;
         if (after) {
           if (!session?.accessToken) return json({ error: 'Open Shopify Admin to load another page.' }, 401);
@@ -315,8 +326,11 @@ export default {
           if (!plan.is_pro) return json({ error: 'Additional catalog pages require an active Pro plan.' }, 403);
         }
         const res = await scanShopifyStore(shopTarget, { accessToken: session?.accessToken, apiVersion, after }, ctx);
-        return json(res, 200);
+        return json(res, res.catalog_status === 'unavailable' ? 503 : 200);
       } catch (err) {
+        if (err.code === 'ADMIN_CATALOG_UNAVAILABLE') {
+          return json({ error: err.message, code: err.code, catalog_status: 'unavailable', screening_performed: false }, 503);
+        }
         return json({ error: err.message }, 400);
       }
     }

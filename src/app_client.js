@@ -133,6 +133,8 @@ function setScanBusy(busy){
   btn.disabled = busy;
   $('shop').readOnly = busy || Boolean(authenticatedShop);
   if($('sample')) $('sample').disabled = busy;
+  const picker = document.getElementById('chooseCsv');
+  if(picker) picker.disabled = busy;
   btn.setAttribute('aria-busy', String(busy));
   btn.innerHTML = busy ? ico('spinner', 'ico spin') + 'Scanning catalog…' : ico('scan') + 'Scan catalog';
   $('out').setAttribute('aria-busy',String(busy));
@@ -248,6 +250,14 @@ function renderDraft(d){
 function metric(label, value, detail, tone=''){
   return '<div class="cell"><span class="small">' + esc(label) + '</span><strong class="' + tone + '">' + esc(value) + '</strong>' + detail + '</div>';
 }
+function publicRecovery(){
+  const local = typeof openLocalCsv === 'function' ?
+    '<button type="button" class="btn btn-sm" onclick="openLocalCsv()">Check a local CSV</button>' :
+    '<a class="btn btn-sm" href="/#csvReview" target="_blank" rel="noopener noreferrer">Open local CSV review</a>';
+  return '<div class="row recovery">' + local
+    + '<a class="btn btn-sm" href="https://apps.shopify.com/ultrathink-geo-recall-shield" target="_blank" rel="noopener noreferrer">Open app in Shopify ' + ico('external','ico-xs') + '</a>'
+    + '<button class="link" type="button" onclick="showSample()">See sample report</button></div>';
+}
 function renderReport(d){
   const total = Number(d.products_scanned) || 0;
   const checked = Number(d.global_recalls_checked) || 0;
@@ -261,12 +271,15 @@ function renderReport(d){
   if(!total){
     return start + '</div>' + note('No products to check',d.authenticated_admin ?
       'No products were returned for this batch. Try the first page again.' :
-      'We could not read a public product feed or sitemap. Check the URL, then try again or open the app in Shopify Admin. No screening was performed.','caution') + '</div>';
+      'The public feed returned no products. No screening was performed. Check the store URL or review a product export.','caution')
+      + (d.authenticated_admin ? '' : publicRecovery()) + '</div>';
   }
   const score = Math.max(0,Math.min(100,Number(d.ai_shopping_geo_score) || 0));
   const meter = '<span class="meter" aria-hidden="true"><i style="--percentage:' + score + '%"></i></span>';
   return start + '<button class="btn btn-sm" onclick="saveReport()">' + ico('download','ico-xs') + 'Save report</button></div>'
     + (d.sample ? '<p class="small">Fictional products and notices. No store was scanned.</p>' : '')
+    + (d.catalog_source === 'sitemap_products_xml' ? note('Listings only','The public sitemap provides product links and titles. This check cannot verify barcodes, stock or variants.','caution') : '')
+    + (d.skipped_products ? note('Partial catalog',d.skipped_products + ' incomplete product records were excluded.','caution') : '')
     + '<div class="kpi">' + metric('Data readiness',score + '/100',meter,'good')
     + metric('Products',total,'<span class="number">' + (Number(d.products_with_barcodes) || 0) + ' with codes</span>')
     + metric('Notices',checked,'<span class="number">Sampled</span>')
@@ -357,14 +370,22 @@ async function runScan(page=0){
     lastLlms = '';
     out.innerHTML = '<div class="skel-wrap" role="status">Reading products and checking recall sources…<span class="skel"></span><span class="skel"></span></div>';
   }
+  if($('toast')) $('toast').classList.remove('show');
   setScanBusy(true);
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(),30000);
   try{
     const headers = await authHeaders();
-    const query = encodeURIComponent(shop) + (cursor ? '&after=' + encodeURIComponent(cursor) : '');
+    const query = encodeURIComponent(shop) + (authenticatedShop ? '&scope=admin' : '') + (cursor ? '&after=' + encodeURIComponent(cursor) : '');
     const r = await fetch('/api/scan?shop=' + query, { headers, signal: controller.signal });
     const d = await r.json().catch(() => null);
+    if(!r.ok && d?.catalog_status === 'unavailable' && !authenticatedShop && d.code?.startsWith('PUBLIC_')){
+      const blocked = d.code === 'PUBLIC_CATALOG_RESTRICTED';
+      out.innerHTML = note(blocked ? 'Storefront access restricted' : 'Public catalog unavailable',d.error,'caution') + publicRecovery();
+      if($('intro')) $('intro').hidden = true;
+      out.focus?.();
+      return;
+    }
     if(!r.ok || !d) throw new Error(d?.error || 'The server could not complete this scan. Try again.');
     if(authenticatedShop && d.store_domain && d.store_domain !== authenticatedShop) throw new Error('Reopen this app in the correct Shopify store.');
     if(authenticatedShop && d.authenticated_admin === false) throw new Error('The Admin session ended. Reopen the app in Shopify to check private products.');
@@ -373,11 +394,16 @@ async function runScan(page=0){
     const total = Number(d.products_scanned);
     const alerts = d.recall_alerts?.length || 0;
     if(!total) showToast('No products to check','info');
+    else if(d.screening_performed === false) showToast('Catalog loaded. Recall checks unavailable.','info');
     else if(alerts) showToast(alerts + (alerts === 1 ? ' possible match' : ' possible matches') + ' to review','info');
     else showToast(total + (total === 1 ? ' product checked' : ' products checked'), 'ok');
   }catch(err){
     const message = err.name === 'AbortError' ? 'The scan timed out. Please retry.' : err.message || 'Check your connection and try again.';
-    if(!preserve) {
+    if(preserve) {
+      out.innerHTML = note('Previous batch still shown',message,'caution') + renderReport(currentReport);
+      updatePages();
+      out.focus?.();
+    } else {
       out.innerHTML = note('Catalog scan failed',message,'problem');
       if($('intro')) $('intro').hidden = Boolean(authenticatedShop);
     }
@@ -450,6 +476,10 @@ window.addEventListener('DOMContentLoaded', async () => {
       $('intro').hidden = false;
     }
   });
+  if(location.hash === '#csvReview' && typeof openLocalCsv === 'function'){
+    openLocalCsv();
+    return;
+  }
   const params = new URLSearchParams(location.search);
   const embedded = params.has('host') || params.has('embedded') || params.has('id_token');
   if(embedded){
