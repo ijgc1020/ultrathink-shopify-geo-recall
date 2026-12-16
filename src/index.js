@@ -111,7 +111,7 @@ async function proxyStaticAsset(request, ctx, cfg) {
     } catch {}
   }
 
-  const upstream = await fetch(cfg.sourceUrl, { method: request.method, headers: range ? { range } : {} });
+  const upstream = await fetch(cfg.sourceUrl, { method: request.method, headers: range ? { range } : {}, signal: AbortSignal.timeout(12000) });
   if (!upstream.ok && upstream.status !== 206) {
     upstream.body?.cancel?.().catch?.(() => {});
     return json({ error: cfg.errorMessage }, cfg.fallbackStatus);

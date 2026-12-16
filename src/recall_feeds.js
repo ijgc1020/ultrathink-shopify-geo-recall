@@ -13,6 +13,7 @@ const DAY_MS = 86_400_000;
 const CPSC_LOOKBACK_MS = 180 * DAY_MS;
 const utcDay = (time) => new Date(time).toISOString().slice(0, 10);
 const memory = new Map();
+const inFlight = new Map();
 
 function invalidRow(value) {
   return !value || typeof value !== 'object' || Array.isArray(value) || value.partial || value.error ||
@@ -43,14 +44,17 @@ function parseAmerican(data, now) {
     throw new Error('Unexpected CPSC format');
   }
   const today = Math.floor(now / DAY_MS) * DAY_MS;
-  const recent = data.filter(record => {
+  const recent = [];
+  for (const record of data) {
     if (typeof record.RecallDate !== 'string') throw new Error('Missing CPSC date');
     const published = Date.parse(record.RecallDate);
     if (!Number.isFinite(published)) throw new Error('Invalid CPSC date');
-    return published >= today - CPSC_LOOKBACK_MS && published < today + DAY_MS;
-  });
-  recent.sort((a, b) => Date.parse(b.RecallDate) - Date.parse(a.RecallDate));
-  return recent.map((record) => {
+    if (published >= today - CPSC_LOOKBACK_MS && published < today + DAY_MS) {
+      recent.push({ record, published });
+    }
+  }
+  recent.sort((a, b) => b.published - a.published);
+  return recent.map(({ record }) => {
     // Current CPSC responses store UPCs separately. Keep legacy per-product UPCs too.
     const codes = [...(record.ProductUPCs || []), ...(record.Products || [])];
     const gtins = matcher.identifiers(codes.map((product) => product?.UPC));
@@ -85,41 +89,49 @@ async function readFeed(feed, ctx) {
   const memo = memory.get(feed.source);
   if (memo && now - memo.fetched_at < (memo.available ? MEMORY_TTL_MS : RETRY_MS)) return memo;
 
-  const cache = globalThis.caches?.default;
-  const key = new Request('https://cache.ultrathink.internal/recalls-v4/' + feed.source);
-  if (cache) {
-    try {
-      const item = await cache.match(key);
-      const stored = item && await item.json();
-      if (stored?.source === feed.source && Array.isArray(stored.rows) && now - stored.fetched_at < EDGE_TTL_SEC * 1000) {
-        return remember(stored);
-      }
-    } catch { /* A cache miss must fall through to the source. */ }
-  }
+  const active = inFlight.get(feed.source);
+  if (active) return active;
 
-  const snapshot = { source: feed.source, name: feed.name, fetched_at: now, available: false, rows: [] };
-  try {
-    const response = await fetch(feed.url(now), {
-      headers: { accept: 'application/json', 'user-agent': 'UltrathinkShopifyApp/2.0' },
-      signal: AbortSignal.timeout(TIMEOUT_MS),
-    });
-    if (response.status !== 200 || response.headers.has('content-range')) {
-      response.body?.cancel().catch(() => {});
-      return remember(snapshot);
+  const task = (async () => {
+    const cache = globalThis.caches?.default;
+    const key = new Request('https://cache.ultrathink.internal/recalls-v4/' + feed.source);
+    if (cache) {
+      try {
+        const item = await cache.match(key);
+        const stored = item && await item.json();
+        if (stored?.source === feed.source && Array.isArray(stored.rows) && now - stored.fetched_at < EDGE_TTL_SEC * 1000) {
+          return remember(stored);
+        }
+      } catch { /* A cache miss must fall through to the source. */ }
     }
-    const rows = feed.parse(await response.json(), now);
-    snapshot.rows = rows.filter((record) => record.gtins.length || matcher.usableBrand(record.brand)).slice(0, feed.limit);
-    snapshot.available = true;
-  } catch { return remember(snapshot); }
 
-  if (cache && snapshot.rows.length) {
-    const save = Promise.resolve().then(() => cache.put(key, Response.json(snapshot, {
-      headers: { 'cache-control': 'public, max-age=' + EDGE_TTL_SEC },
-    }))).catch(() => {});
-    if (ctx?.waitUntil) ctx.waitUntil(save);
-    else await save;
-  }
-  return remember(snapshot);
+    const snapshot = { source: feed.source, name: feed.name, fetched_at: now, available: false, rows: [] };
+    try {
+      const response = await fetch(feed.url(now), {
+        headers: { accept: 'application/json', 'user-agent': 'UltrathinkShopifyApp/2.0' },
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+      });
+      if (response.status !== 200 || response.headers.has('content-range')) {
+        response.body?.cancel().catch(() => {});
+        return remember(snapshot);
+      }
+      const rows = feed.parse(await response.json(), now);
+      snapshot.rows = rows.filter((record) => record.gtins.length || matcher.usableBrand(record.brand)).slice(0, feed.limit);
+      snapshot.available = true;
+    } catch { return remember(snapshot); }
+
+    if (cache && snapshot.rows.length) {
+      const save = Promise.resolve().then(() => cache.put(key, Response.json(snapshot, {
+        headers: { 'cache-control': 'public, max-age=' + EDGE_TTL_SEC },
+      }))).catch(() => {});
+      if (ctx?.waitUntil) ctx.waitUntil(save);
+      else await save;
+    }
+    return remember(snapshot);
+  })();
+  inFlight.set(feed.source, task);
+  try { return await task; }
+  finally { if (inFlight.get(feed.source) === task) inFlight.delete(feed.source); }
 }
 
 export async function recallSnapshot(ctx) {

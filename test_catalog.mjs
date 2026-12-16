@@ -78,6 +78,18 @@ test('barcodes use canonical equality, whole numeric SKU matches remain separate
   assert.equal(check({sku:'ABC-0123456789012'}).length,0);
   assert.equal(check({sku:'0123456789012'})[0].match_kind,'sku');
   assert.equal(check({barcode:'00000000'}).length,0);
+  // Multi-variant: later barcode upgrades earlier SKU, notice order & earliest GTIN index preserved
+  const multi = matchCatalogRecalls(
+    [{ id: 9, title: 'Multi', variants: [{ barcode: '', sku: '012345678905' }, { barcode: '888888888885', sku: '' }, { barcode: '999999999994', sku: '' }, { barcode: '012345678905', sku: '' }] }],
+    [
+      { source: 'FR_RAPPELCONSO', reference: 'R1', gtins: ['012345678905', '999999999994'] },
+      { source: 'US_CPSC', reference: 'R2', gtins: ['888888888885'] },
+    ],
+  );
+  assert.deepEqual(multi.map(m => [m.recall_reference, m.match_kind, m.match_reason]), [
+    ['R1', 'barcode', 'GTIN Match (012345678905)'],
+    ['R2', 'barcode', 'GTIN Match (888888888885)'],
+  ]);
 });
 
 test('brand matching respects word boundaries, accents and placeholder names', () => {

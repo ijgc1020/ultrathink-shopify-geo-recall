@@ -444,11 +444,13 @@ export async function scanShopifyStore(rawDomain, options = {}, ctx = null) {
 
 export function buildScanReport({ domain, products, catalogSource, prodStatus, nextCursor, records, sources, llms, ucp, skipped = 0 }) {
   const alerts = matchCatalogRecalls(products, records);
+  const alertCounts = new Int32Array(products.length);
+  for (let i = 0; i < alerts.length; i++) alertCounts[alerts[i].product_index]++;
   const rows = products.map((product, index) => ({
     title: product.title, exportable: publishable(product),
     variants: product.variants.length, more_variants: Boolean(product.moreVariants),
     barcodes: product.variants.filter((variant) => numericIdentifier(variant.barcode)).length,
-    alerts: alerts.filter((alert) => alert.product_index === index).length,
+    alerts: alertCounts[index],
   }));
   const listed = rows.filter((row) => row.exportable).length;
   const coded = rows.filter((row) => row.barcodes).length;
