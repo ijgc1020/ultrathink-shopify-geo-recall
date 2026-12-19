@@ -2,9 +2,9 @@ name = "ultrathink-shopify-geo-recall"
 main = "src/index.js"
 compatibility_date = "2026-01-01"
 keep_vars = true
+minify = true
 
 [vars]
-ULTRATHINK_API_BASE = "https://api.eurocompliancestudio.com"
 SHOPIFY_API_KEY = "c0e7a4105741812ff095e69ed281f8ab"
 SHOPIFY_API_VERSION = "2026-01"
 PRO_PRICE_USD = "14.00"

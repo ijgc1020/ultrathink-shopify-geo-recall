@@ -24,8 +24,12 @@ const UI_ICON_PATHS = {
   spinner: '<path d="M12 3a9 9 0 1 1-6.36 2.64"/>',
 };
 
+const SVG_SPRITE = '<svg hidden aria-hidden="true">'
+  + Object.entries(UI_ICON_PATHS).map(([id, body]) => `<symbol id="i-${id}" viewBox="0 0 24 24">${body}</symbol>`).join('')
+  + '</svg>';
+
 function uiIcon(name, cls = 'ico') {
-  return `<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${UI_ICON_PATHS[name] || ''}</svg>`;
+  return `<svg class="${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
 }
 
 function labelArt() {
@@ -35,27 +39,27 @@ function labelArt() {
   const bars = widths.map((width, i) => {
     const start = x;
     x += width;
-    return i % 2 ? '' : `<rect x="${start}" width="${width}" height="31"/>`;
+    return i % 2 ? '' : `M${start} 0h${width}v31h-${width}Z`;
   }).join('');
-  return `<svg class="art" width="268" height="216" viewBox="0 0 268 216" fill="none" aria-hidden="true">
-    <g class="plate" stroke-width="1.4" stroke-linejoin="round">
-      <path d="M40 59 111 21 229 48 158 87Z" fill="#4a5c55" stroke="#88a497"/>
-      <path d="M158 87 229 48 229 149 158 190Z" fill="#1b2924" stroke="#5b7569"/>
-      <path d="M40 59 158 87 158 190 40 159Z" fill="#283a33" stroke="#749383"/>
-      <path d="M101 74 171 35M74 41 191 68 191 169" stroke="#192820" stroke-width="2"/>
-      <path d="M61 48 177 76 177 107 190 96 195 98 200 94 206 90 206 61 89 33Z" fill="#9adbc0"/>
-      <path d="M177 76 177 107 190 96 195 98 200 94 206 90 206 61Z" fill="#56a687"/>
-      <g transform="matrix(1,.248,0,1,48,79)">
-        <rect width="102" height="67" rx="4" fill="#cdf7e4"/>
-        <g fill="#152e24" transform="translate(8,9) scale(.85,1)">${bars}</g>
-        <path d="M8 49h55M8 55h37" stroke="#567c6b" stroke-width="3"/>
-        <path d="m81 51 4 4 8-9" stroke="#1b6142" stroke-width="3"/>
-      </g>
-      <path d="M208 135v-16l-5 8m5-8 5 3m-11 20 13-8" stroke="#89a695" stroke-width="2"/>
-    </g>
-    <path d="M20 92V72h18m116 25h19v20M20 129v20h18m116 25h19v-20" stroke="#79edbc" stroke-width="2.5"/>
-    <path class="beam" d="m10 100 164 40 77-43" stroke="#53e9a7" stroke-width="3"/>
-  </svg>`;
+  return `<svg class="art" width="268" height="216" viewBox="0 0 268 216" fill="none" aria-hidden="true">`
+    + `<g class="plate" stroke-width="1.4" stroke-linejoin="round">`
+    + `<path d="M40 59 111 21 229 48 158 87Z" fill="#4a5c55" stroke="#88a497"/>`
+    + `<path d="M158 87 229 48 229 149 158 190Z" fill="#1b2924" stroke="#5b7569"/>`
+    + `<path d="M40 59 158 87 158 190 40 159Z" fill="#283a33" stroke="#749383"/>`
+    + `<path d="M101 74 171 35M74 41 191 68 191 169" stroke="#192820" stroke-width="2"/>`
+    + `<path d="M61 48 177 76 177 107 190 96 195 98 200 94 206 90 206 61 89 33Z" fill="#9adbc0"/>`
+    + `<path d="M177 76 177 107 190 96 195 98 200 94 206 90 206 61Z" fill="#56a687"/>`
+    + `<g transform="matrix(1,.248,0,1,48,79)">`
+    + `<rect width="102" height="67" rx="4" fill="#cdf7e4"/>`
+    + `<path fill="#152e24" transform="translate(8,9) scale(.85,1)" d="${bars}"/>`
+    + `<path d="M8 49h55M8 55h37" stroke="#567c6b" stroke-width="3"/>`
+    + `<path d="m81 51 4 4 8-9" stroke="#1b6142" stroke-width="3"/>`
+    + `</g>`
+    + `<path d="M208 135v-16l-5 8m5-8 5 3m-11 20 13-8" stroke="#89a695" stroke-width="2"/>`
+    + `</g>`
+    + `<path d="M20 92V72h18m116 25h19v20M20 129v20h18m116 25h19v-20" stroke="#79edbc" stroke-width="2.5"/>`
+    + `<path class="beam" d="m10 100 164 40 77-43" stroke="#53e9a7" stroke-width="3"/>`
+    + `</svg>`;
 }
 
 function sampleScan() {
@@ -74,6 +78,15 @@ function sampleScan() {
     domain: 'north-trail.example', products, catalogSource: 'demo', records, sources, llms: 'missing', ucp: 'found',
   }), scanned_at: null, sample: true };
 }
+
+function trimScript(src) {
+  return src.split('\n').map((line) => line.trim()).filter(Boolean).join('\n');
+}
+
+const LABEL_ART = labelArt();
+const DEMO_JSON = safeInlineJson(sampleScan());
+const CSV_SCRIPT = trimScript(`const csvMatcher = (${createRecallMatcher.toString()})();\n${merchantCsvClient}`);
+const APP_CLIENT = trimScript(appClient);
 
 const csvPanel = `
       <details id="csvReview">
@@ -104,6 +117,7 @@ export function renderAppHtml(clientId, defaultShop, pricingUrl, appHandle, incl
   <style>${appStyle}</style>
 </head>
 <body>
+${SVG_SPRITE}
 <div class="wrap">
   <header class="bar header">
     <div class="brand">${uiIcon('shield','ico-lg')}Ultrathink Labs<small>Shopify</small></div>
@@ -115,7 +129,7 @@ export function renderAppHtml(clientId, defaultShop, pricingUrl, appHandle, incl
         <h1>GEO &amp; Recall Shield</h1>
         <p>Screen Shopify products for possible recalls, check what shopping assistants can read and build an <code>llms.txt</code> catalog.</p>
       </div>
-      ${labelArt()}
+      ${LABEL_ART}
     </div>
     <section class="panel" aria-label="Catalog scanner">
       <form id="scanForm" class="scan" onsubmit="handleScanSubmit(event)" novalidate>
@@ -193,12 +207,9 @@ export function renderAppHtml(clientId, defaultShop, pricingUrl, appHandle, incl
 <div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true"></div>
 <script>
 const APP_HANDLE = ${safeInlineJson(safeAppHandle)};
-const ICONS = ${safeInlineJson(UI_ICON_PATHS)};
 let managedPricingUrl = ${safeInlineJson(pricingUrl)};
-const demo = ${safeInlineJson(sampleScan())};
-${includeAppBridge ? '' : `const csvMatcher = (${createRecallMatcher.toString()})();
-${merchantCsvClient}`}
-${appClient}
+const demo = ${DEMO_JSON};
+${includeAppBridge ? '' : CSV_SCRIPT + '\n'}${APP_CLIENT}
 </script>
 </body></html>`;
 }

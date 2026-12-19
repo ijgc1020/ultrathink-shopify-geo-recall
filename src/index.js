@@ -91,27 +91,92 @@ function etagMatches(ifNoneMatch, etag) {
   return ifNoneMatch.split(',').some((tag) => clean(tag) === target);
 }
 
+function parseByteRange(header, total) {
+  const m = /^bytes=(.+)$/i.exec(String(header || '').trim());
+  if (!m) return 'invalid';
+  const spec = m[1].trim();
+  if (spec.includes(',')) return 'multi';
+  const dash = spec.indexOf('-');
+  if (dash === -1) return 'invalid';
+  const startStr = spec.slice(0, dash).trim();
+  const endStr = spec.slice(dash + 1).trim();
+  if (!startStr && !endStr) return 'invalid';
+  if (!startStr) {
+    if (!/^\d+$/.test(endStr)) return 'invalid';
+    const suffix = Number(endStr);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0 || total <= 0) return 'invalid';
+    return { start: Math.max(0, total - suffix), end: total - 1 };
+  }
+  if (!/^\d+$/.test(startStr) || (endStr && !/^\d+$/.test(endStr))) return 'invalid';
+  const start = Number(startStr);
+  const end = endStr ? Math.min(Number(endStr), total - 1) : total - 1;
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start >= total || start > end) return 'invalid';
+  return { start, end };
+}
+
 async function proxyStaticAsset(request, ctx, cfg) {
   const range = request.headers.get('range');
   const inm = request.headers.get('if-none-match');
-  const edgeCache = !range && typeof caches !== 'undefined' && caches?.default ? caches.default : null;
+  const edgeCache = typeof caches !== 'undefined' && caches?.default ? caches.default : null;
   const cacheKey = edgeCache ? new Request(cfg.cacheUrl, { method: 'GET' }) : null;
 
   if (edgeCache && cacheKey) {
     try {
       const hit = await edgeCache.match(cacheKey);
       if (hit) {
-        const is304 = etagMatches(inm, hit.headers.get('etag'));
-        if (is304 || request.method === 'HEAD') {
-          hit.body?.cancel?.().catch?.(() => {});
-          return new Response(null, { status: is304 ? 304 : 200, headers: hit.headers });
+        if (!range || !cfg.acceptRanges) {
+          const is304 = etagMatches(inm, hit.headers.get('etag'));
+          if (is304 || request.method === 'HEAD') {
+            hit.body?.cancel?.().catch?.(() => {});
+            return new Response(null, { status: is304 ? 304 : 200, headers: hit.headers });
+          }
+          return hit;
         }
-        return hit;
+        const buf = new Uint8Array(await hit.arrayBuffer());
+        const parsed = parseByteRange(range, buf.byteLength);
+        if (parsed === 'invalid') {
+          return new Response(null, {
+            status: 416,
+            headers: {
+              'content-range': `bytes */${buf.byteLength}`,
+              'cache-control': cfg.cacheControl,
+              'x-content-type-options': 'nosniff',
+            },
+          });
+        }
+        if (parsed !== 'multi') {
+          const slice = buf.subarray(parsed.start, parsed.end + 1);
+          const rHeaders = new Headers(hit.headers);
+          rHeaders.set('content-range', `bytes ${parsed.start}-${parsed.end}/${buf.byteLength}`);
+          rHeaders.set('content-length', String(slice.byteLength));
+          return new Response(request.method === 'HEAD' ? null : slice, { status: 206, headers: rHeaders });
+        }
       }
     } catch {}
   }
 
-  const upstream = await fetch(cfg.sourceUrl, { method: request.method, headers: range ? { range } : {}, signal: AbortSignal.timeout(12000) });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+  let upstream;
+  try {
+    upstream = await fetch(cfg.sourceUrl, {
+      method: request.method,
+      headers: cfg.acceptRanges && range ? { range } : {},
+      signal: controller.signal,
+    });
+  } catch {
+    return json({ error: cfg.errorMessage }, cfg.fallbackStatus);
+  } finally {
+    clearTimeout(timer);
+  }
+  if (upstream.status === 416) {
+    upstream.body?.cancel?.().catch?.(() => {});
+    const cr = upstream.headers.get('content-range');
+    return new Response(null, {
+      status: 416,
+      headers: { ...(cr ? { 'content-range': cr } : {}), 'cache-control': cfg.cacheControl, 'x-content-type-options': 'nosniff' },
+    });
+  }
   if (!upstream.ok && upstream.status !== 206) {
     upstream.body?.cancel?.().catch?.(() => {});
     return json({ error: cfg.errorMessage }, cfg.fallbackStatus);
@@ -137,27 +202,29 @@ async function proxyStaticAsset(request, ctx, cfg) {
   return matched304 ? new Response(null, { status: 304, headers }) : fullResp;
 }
 
-async function exchangeTokenCached(shop, jwt, apiKey, secret) {
+async function exchangeTokenCached(verified, jwt, apiKey, secret) {
   const now = Date.now();
-  const cacheKey = await sha256Hex(jwt);
+  const cacheKey = verified.sub ? `${apiKey}|${verified.shop}|${verified.sub}` : `${apiKey}|${verified.shop}|${await sha256Hex(jwt)}`;
   const existing = tokenExchangeCache.get(cacheKey);
-  if (existing && existing.expMs > now) return existing.promise;
+  if (existing && existing.expMs > now) {
+    tokenExchangeCache.delete(cacheKey);
+    tokenExchangeCache.set(cacheKey, existing);
+    return { accessToken: existing.token, tokenCacheKey: cacheKey };
+  }
+  if (existing) tokenExchangeCache.delete(cacheKey);
 
+  const token = await exchangeShopifySessionToken(verified.shop, jwt, apiKey, secret);
+  const storedAt = Date.now();
   if (tokenExchangeCache.size >= MAX_TOKEN_CACHE) {
     for (const [k, v] of tokenExchangeCache) {
-      if (v.expMs <= now) tokenExchangeCache.delete(k);
+      if (v.expMs <= storedAt) tokenExchangeCache.delete(k);
     }
     if (tokenExchangeCache.size >= MAX_TOKEN_CACHE) {
       tokenExchangeCache.delete(tokenExchangeCache.keys().next().value);
     }
   }
-
-  const promise = exchangeShopifySessionToken(shop, jwt, apiKey, secret);
-  tokenExchangeCache.set(cacheKey, { expMs: now + TOKEN_EXCHANGE_TTL_MS, promise });
-  promise.catch(() => {
-    if (tokenExchangeCache.get(cacheKey)?.promise === promise) tokenExchangeCache.delete(cacheKey);
-  });
-  return promise;
+  tokenExchangeCache.set(cacheKey, { expMs: storedAt + TOKEN_EXCHANGE_TTL_MS, token });
+  return { accessToken: token, tokenCacheKey: cacheKey };
 }
 
 async function resolveAdminSession(request, env) {
@@ -171,8 +238,8 @@ async function resolveAdminSession(request, env) {
     const verified = await verifySessionTokenJwt(jwt, apiKey, secret);
     if (!verified) return { error: 'Invalid Shopify App Bridge session token' };
     try {
-      const accessToken = await exchangeTokenCached(verified.shop, jwt, apiKey, secret);
-      return { shop: verified.shop, accessToken, authMode: 'app_bridge_token_exchange' };
+      const { accessToken, tokenCacheKey } = await exchangeTokenCached(verified, jwt, apiKey, secret);
+      return { shop: verified.shop, accessToken, tokenCacheKey, authMode: 'app_bridge_token_exchange' };
     } catch (err) {
       return { error: err.message };
     }
@@ -194,12 +261,51 @@ const HTML_ENC = new TextEncoder();
 function renderAppHtmlBytes(clientId, defaultShop = '', managedPricingUrl = buildManagedPricingUrl(defaultShop), appHandle = DEFAULT_APP_HANDLE, includeAppBridge = true) {
   const key = `${clientId}|${defaultShop}|${managedPricingUrl}|${appHandle}|${includeAppBridge ? '1' : '0'}`;
   let bytes = APP_HTML_MEMO.get(key);
-  if (bytes) return bytes;
+  if (bytes) {
+    APP_HTML_MEMO.delete(key);
+    APP_HTML_MEMO.set(key, bytes);
+    return bytes;
+  }
   const html = renderAppHtml(clientId, defaultShop, managedPricingUrl, appHandle, includeAppBridge);
   bytes = HTML_ENC.encode(html);
   if (APP_HTML_MEMO.size >= 64) APP_HTML_MEMO.delete(APP_HTML_MEMO.keys().next().value);
   APP_HTML_MEMO.set(key, bytes);
   return bytes;
+}
+
+async function readBoundedBytes(request, maxBytes) {
+  if (!request.body || typeof request.body.getReader !== 'function') {
+    const buf = new Uint8Array(await request.arrayBuffer());
+    return buf.byteLength > maxBytes ? null : buf;
+  }
+  const reader = request.body.getReader();
+  const chunks = [];
+  let received = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value?.byteLength) continue;
+      received += value.byteLength;
+      if (received > maxBytes) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    throw err;
+  } finally {
+    reader.releaseLock?.();
+  }
+  const merged = new Uint8Array(received);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return merged;
 }
 
 export default {
@@ -214,7 +320,7 @@ export default {
       return json({
         status: 'ok',
         app: 'ultrathink-shopify-geo-recall',
-        version: '1.8.2',
+        version: '1.8.3',
         domain: 'app.eurocompliancestudio.com',
         secret_configured: Boolean(String(env?.SHOPIFY_API_SECRET || '').trim()),
         billing_usd: env?.PRO_PRICE_USD || '14.00',
@@ -297,6 +403,7 @@ export default {
         try {
           return json({ ...base, authenticated: true, shop: session.shop, ...(await fetchActiveAppSubscriptions(session.shop, session.accessToken, apiVersion)) });
         } catch (err) {
+          if (err?.status === 401 && session.tokenCacheKey) tokenExchangeCache.delete(session.tokenCacheKey);
           const revoked = session.authMode === 'oauth_cookie' && err?.status === 401;
           return json({ ...base, authenticated: err?.status !== 401, shop: session.shop, warning: err.message }, 200, revoked ? { 'set-cookie': CLEAR_SESSION_COOKIE } : {});
         }
@@ -321,13 +428,17 @@ export default {
         if (after) {
           if (!session?.accessToken) return json({ error: 'Open Shopify Admin to load another page.' }, 401);
           if (after.length > 2048) return json({ error: 'Invalid catalog page.' }, 400);
-          const plan = await fetchActiveAppSubscriptions(session.shop, session.accessToken, apiVersion).catch(() => null);
+          const plan = await fetchActiveAppSubscriptions(session.shop, session.accessToken, apiVersion).catch((err) => {
+            if (err?.status === 401 && session.tokenCacheKey) tokenExchangeCache.delete(session.tokenCacheKey);
+            return null;
+          });
           if (!plan) return json({ error: 'Could not verify your plan. Try again in Shopify.' }, 503);
           if (!plan.is_pro) return json({ error: 'Additional catalog pages require an active Pro plan.' }, 403);
         }
         const res = await scanShopifyStore(shopTarget, { accessToken: session?.accessToken, apiVersion, after }, ctx);
         return json(res, res.catalog_status === 'unavailable' ? 503 : 200);
       } catch (err) {
+        if (err?.status === 401 && session?.tokenCacheKey) tokenExchangeCache.delete(session.tokenCacheKey);
         if (err.code === 'ADMIN_CATALOG_UNAVAILABLE') {
           return json({ error: err.message, code: err.code, catalog_status: 'unavailable', screening_performed: false }, 503);
         }
@@ -404,9 +515,12 @@ export default {
     if (path === '/webhooks/compliance' || path.startsWith('/webhooks/') || path.startsWith('/app/webhooks/')) {
       if (request.method !== 'POST') return json({ error: 'Method Not Allowed' }, 405);
       const cl = Number(request.headers.get('content-length') || 0);
-      if (Number.isFinite(cl) && cl > MAX_WEBHOOK_BYTES) return json({ error: 'Payload Too Large' }, 413);
-      const rawBytes = new Uint8Array(await request.arrayBuffer());
-      if (rawBytes.byteLength > MAX_WEBHOOK_BYTES) return json({ error: 'Payload Too Large' }, 413);
+      if (Number.isFinite(cl) && cl > MAX_WEBHOOK_BYTES) {
+        request.body?.cancel?.().catch?.(() => {});
+        return json({ error: 'Payload Too Large' }, 413);
+      }
+      const rawBytes = await readBoundedBytes(request, MAX_WEBHOOK_BYTES);
+      if (!rawBytes) return json({ error: 'Payload Too Large' }, 413);
       const hmac = request.headers.get('x-shopify-hmac-sha256') || '';
       if (!(await verifyWebhookHmac(rawBytes, hmac, String(env?.SHOPIFY_API_SECRET || '').trim()))) {
         return json({ error: 'Invalid webhook HMAC signature' }, 401);

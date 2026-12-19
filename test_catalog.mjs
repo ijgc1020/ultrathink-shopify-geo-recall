@@ -253,7 +253,88 @@ test('toast layering, mobile link targets, empty gtins fallback, auth icon, and 
   const html = await (await worker.fetch(new Request('https://app.example/'), {}, {})).text();
   assert(html.includes('.toast {position:fixed;z-index:60;'), 'Toast must layer above sticky table headers');
   assert(html.includes('.btn-sm,.link {min-height:44px}'), 'Mobile .link targets must be >=44px');
+  assert(html.includes('.header a,.foot a,.alert a,.pages a {display:inline-flex;align-items:center;min-height:44px}'), 'Mobile nav/footer/alert/pager links must be >=44px');
+  assert(html.includes('.toast {bottom:max(16px,env(safe-area-inset-bottom))}'), 'Mobile toast must respect safe-area-inset-bottom');
+  assert(html.includes('th,td:not(:first-child) {overflow-wrap:normal}'), 'Table headers and data cells must prevent mid-word breaks');
   assert(html.includes("ico('globe', 'ico-xs') + 'Public storefront'"), 'Public storefront fallback must preserve globe icon');
+  assert(html.includes('<symbol id="i-shield" viewBox="0 0 24 24">'), 'HTML must use inline SVG symbol sprite');
+  assert(!html.includes('const ICONS ='), 'Legacy duplicated ICONS JSON map must be removed');
+});
+
+test('proxyStaticAsset timeout returns graceful fallback JSON and clears header timer before body streaming', async (t) => {
+  const get = (path) => worker.fetch(new Request('https://app.example' + path), {}, {});
+  // 1. Simulated AbortController timeout on fetch headers -> graceful fallback JSON (never unhandled 500)
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms) => (ms === 12000 ? (queueMicrotask(fn), 4242) : origSetTimeout(fn, ms)));
+  t.mock.method(globalThis, 'fetch', (_url, opts) => new Promise((_resolve, reject) => {
+    opts.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true });
+  }));
+  const timedOutVideo = await get('/walkthrough-1.7.mp4');
+  assert.equal(timedOutVideo.status, 502);
+  assert.deepEqual(await timedOutVideo.json(), { error: 'Demo video unavailable' });
+  const timedOutImg = await get('/proof-billing.png');
+  assert.equal(timedOutImg.status, 404);
+  assert.deepEqual(await timedOutImg.json(), { error: 'Proof image unavailable' });
+
+  // 2. Normal response clears the 12s header timer immediately so slow video streaming is never aborted mid-playback
+  let clearedTimer = null;
+  let capturedSignal = null;
+  t.mock.method(globalThis, 'setTimeout', (_fn, ms) => (ms === 12000 ? 7777 : origSetTimeout(_fn, ms)));
+  t.mock.method(globalThis, 'clearTimeout', (id) => {
+    if (id === 7777) clearedTimer = id;
+    else origClearTimeout(id);
+  });
+  t.mock.method(globalThis, 'fetch', async (_url, opts) => {
+    capturedSignal = opts.signal;
+    return new Response('video-stream-bytes', { status: 200, headers: { 'content-length': '18' } });
+  });
+  const okVideo = await get('/demo.mp4');
+  assert.equal(okVideo.status, 200);
+  assert.equal(clearedTimer, 7777, 'Header timeout must be cleared as soon as fetch() resolves headers');
+  assert.equal(capturedSignal.aborted, false, 'AbortSignal must remain unaborted while body streams');
+  assert.equal(await okVideo.text(), 'video-stream-bytes');
+});
+
+test('CPSC normalizes timezone-naive RecallDate to UTC and checks all Manufacturers for usableBrand', async (t) => {
+  const { recallSnapshot } = await import('./src/recall_feeds.js?cpsc-utc-mfg');
+  const now = Date.parse('2026-12-14T12:00:00Z');
+  t.mock.method(Date, 'now', () => now);
+  t.mock.method(globalThis, 'fetch', async (url) => url.includes('saferproducts.gov') ? mockResponse([
+    {
+      RecallID: 2001,
+      RecallDate: '2026-12-14T00:00:00',
+      Title: 'Multi-manufacturer item',
+      Manufacturers: [{ Name: 'Unknown' }, { Name: 'Sample Shop' }],
+      Products: [],
+      ProductUPCs: [],
+    },
+  ]) : unavailable());
+  const { records, sources } = await recallSnapshot();
+  assert.equal(sources[1].available, true);
+  assert.equal(sources[1].notices, 1);
+  assert.equal(records[0].published, '2026-12-14T00:00:00Z');
+  assert.equal(records[0].brand, 'Sample Shop');
+  assert.equal(matchCatalogRecalls([product], records)[0].match_kind, 'brand');
+});
+
+test('webhook stream reading bounds chunked payloads without Content-Length and cancels early with 413', async () => {
+  let chunksProduced = 0;
+  let canceled = false;
+  const chunk = new Uint8Array(65_536).fill(65);
+  const body = new ReadableStream({
+    pull(controller) {
+      if (chunksProduced >= 10) { controller.close(); return; }
+      chunksProduced++;
+      controller.enqueue(chunk);
+    },
+    cancel() { canceled = true; },
+  });
+  const req = new Request('https://app.example/webhooks/compliance', { method: 'POST', body, duplex: 'half' });
+  const res = await worker.fetch(req, { SHOPIFY_API_SECRET: 'test-secret' }, {});
+  assert.equal(res.status, 413);
+  assert.equal(canceled, true, 'Overflowing webhook stream must be canceled immediately');
+  assert(chunksProduced <= 6, `Expected early stream stop, but produced ${chunksProduced} chunks`);
 });
 
 test('CPSC requests bound both dates to the same UTC clock across leap-day midnight', async t => {

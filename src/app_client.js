@@ -5,7 +5,7 @@ let authenticatedShop = '';
 let isScanning = false;
 let toastTimer = 0;
 function esc(v){return String(v??'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');}
-function ico(name, cls){return '<svg class="' + (cls || 'ico') + '" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (ICONS[name] || '') + '</svg>';}
+function ico(name, cls){return '<svg class="' + (cls || 'ico') + '" aria-hidden="true"><use href="#i-' + name + '"/></svg>';}
 function showToast(message, tone){
   const el = $('toast');
   if(!el) return;
@@ -159,15 +159,16 @@ function note(title, description, tone=''){
   return '<div class="note ' + tone + '"><strong>' + esc(title) + '</strong><p>' + esc(description) + '</p></div>';
 }
 function viewTable(headings, rows, name, stacked = false){
+  const r = stacked ? { t:' role="table"', g:' role="rowgroup"', r:' role="row"', h:' role="columnheader"', d:' role="cell"' } : { t:'', g:'', r:'', h:'', d:'' };
   const cell = (value, index) => {
     const label = stacked && index ? '<span class="coverage-label" aria-hidden="true">' + esc(headings[index]) + '</span>' : '';
-    return '<td>' + label + esc(value) + '</td>';
+    return '<td' + r.d + '>' + label + esc(value) + '</td>';
   };
-  return '<div class="table' + (stacked ? ' coverage-table' : '') + '" role="region" tabindex="0" aria-label="' + esc(name) + '">'
-    + '<table aria-label="' + esc(name) + '"><thead><tr>'
-    + headings.map((label) => '<th scope="col">' + esc(label) + '</th>').join('')
-    + '</tr></thead><tbody>'
-    + rows.map((row) => '<tr>' + row.map(cell).join('') + '</tr>').join('')
+  return '<div class="table' + (stacked ? ' coverage-table' : '') + '" tabindex="0">'
+    + '<table' + r.t + ' aria-label="' + esc(name) + '"><thead' + r.g + '><tr' + r.r + '>'
+    + headings.map((label) => '<th scope="col"' + r.h + '>' + esc(label) + '</th>').join('')
+    + '</tr></thead><tbody' + r.g + '>'
+    + rows.map((row) => '<tr' + r.r + '>' + row.map(cell).join('') + '</tr>').join('')
     + '</tbody></table></div>';
 }
 function disclosure(title, contents){
@@ -190,18 +191,18 @@ function renderCoverage(d, alerts){
   const reviewed = Number(d.global_recalls_checked) || 0;
   let title = 'No overlaps in the sampled notices';
   const hints = [];
+  const unavailable = missing.filter(feed => !feed.available).map(feed => feed.name);
+  const empty = missing.filter(feed => feed.available).map(feed => feed.name);
   if(alerts.length){
     title = alerts.length + (alerts.length === 1 ? ' possible recall match' : ' possible recall matches');
     hints.push('Compare the product, model and lot with each notice. A shared brand or SKU alone cannot confirm a recall.');
   }else if(!reviewed){
     title = 'Recall screening unavailable';
-    hints.push('No usable notices were returned. Try again later.');
+    hints.push(unavailable.length ? 'No usable notices were returned.' : 'No usable notices were returned. Try again later.');
   }else{
     hints.push('Only the sampled records were checked. Other notices may apply.');
   }
   if(missing.length){
-    const unavailable = missing.filter(feed => !feed.available).map(feed => feed.name);
-    const empty = missing.filter(feed => feed.available).map(feed => feed.name);
     if(unavailable.length) hints.push('Could not load ' + unavailable.join(' and ') + '. Retry later.');
     if(empty.length) hints.push('No usable notices from ' + empty.join(' and ') + '.');
     if(!alerts.length && reviewed) title = 'Partial recall screening';
@@ -249,8 +250,8 @@ function renderReadiness(d){
 function renderDraft(d){
   if(!lastLlms) return note('No public links to export','Review which products are published to the online store before creating a draft.','caution');
   return '<div class="index-box"><div class="bar"><h3>llms.txt draft</h3><div class="row">'
-    + '<button class="btn btn-sm" onclick="copyLlms(this)">' + ico('copy','ico-xs') + 'Copy</button>'
-    + '<button class="btn btn-sm" onclick="downloadLlms()">' + ico('download','ico-xs') + 'Save llms.txt</button></div></div>'
+    + '<button type="button" class="btn btn-sm" onclick="copyLlms(this)">' + ico('copy','ico-xs') + 'Copy</button>'
+    + '<button type="button" class="btn btn-sm" onclick="downloadLlms()">' + ico('download','ico-xs') + 'Save llms.txt</button></div></div>'
     + '<p>Review these links and merge this batch with any existing file before publishing.</p>'
     + '<pre tabindex="0" aria-label="Generated llms.txt">' + esc(lastLlms) + '</pre></div>';
 }
@@ -283,10 +284,10 @@ function renderReport(d){
   }
   const score = Math.max(0,Math.min(100,Number(d.ai_shopping_geo_score) || 0));
   const meter = '<span class="meter" aria-hidden="true"><i style="--percentage:' + score + '%"></i></span>';
-  return start + '<button class="btn btn-sm" onclick="saveReport()">' + ico('download','ico-xs') + 'Save report</button></div>'
+  return start + '<button type="button" class="btn btn-sm" onclick="saveReport()">' + ico('download','ico-xs') + 'Save report</button></div>'
     + (d.sample ? '<p class="small">Fictional products and notices. No store was scanned.</p>' : '')
     + (d.catalog_source === 'sitemap_products_xml' ? note('Listings only','The public sitemap provides product links and titles. This check cannot verify barcodes, stock or variants.','caution') : '')
-    + (d.skipped_products ? note('Partial catalog',d.skipped_products + ' incomplete product records were excluded.','caution') : '')
+    + (d.skipped_products ? note('Partial catalog',d.skipped_products + (d.skipped_products === 1 ? ' incomplete product record was excluded.' : ' incomplete product records were excluded.'),'caution') : '')
     + '<div class="kpi">' + metric('Data readiness',score + '/100',meter,'good')
     + metric('Products',total,'<span class="number">' + (Number(d.products_with_barcodes) || 0) + ' with codes</span>')
     + metric('Notices',checked,'<span class="number">Sampled</span>')
@@ -330,9 +331,9 @@ async function copyLlms(btn){
 function updatePages(){
   const nav = $('out').querySelector?.('.pages');
   if(!nav || !currentReport?.authenticated_admin || (!currentPage && !currentReport.next_cursor)) return;
-  const previous = currentPage > 0 ? '<button class="btn btn-sm" onclick="runScan(currentPage-1)">Previous batch</button>' : '';
+  const previous = currentPage > 0 ? '<button type="button" class="btn btn-sm" onclick="runScan(currentPage-1)">Previous batch</button>' : '';
   const next = currentReport.next_cursor ? isPro ?
-    '<button class="btn btn-sm" onclick="runScan(currentPage+1)">Next batch ' + ico('arrow') + '</button>' :
+    '<button type="button" class="btn btn-sm" onclick="runScan(currentPage+1)">Next batch ' + ico('arrow') + '</button>' :
     '<a href="#billingCard">Continue with Pro</a>' : '';
   nav.innerHTML = previous + '<span class="small">Batch ' + (currentPage + 1) + ' · Save each batch separately</span>' + next;
 }
@@ -390,7 +391,7 @@ async function runScan(page=0){
       const blocked = d.code === 'PUBLIC_CATALOG_RESTRICTED';
       out.innerHTML = note(blocked ? 'Storefront access restricted' : 'Public catalog unavailable',d.error,'caution') + publicRecovery();
       if($('intro')) $('intro').hidden = true;
-      out.focus?.();
+      out.focus?.({preventScroll:true});
       return;
     }
     if(!r.ok || !d) throw new Error(d?.error || 'The server could not complete this scan. Try again.');
@@ -409,7 +410,7 @@ async function runScan(page=0){
     if(preserve) {
       out.innerHTML = note('Previous batch still shown',message,'caution') + renderReport(currentReport);
       updatePages();
-      out.focus?.();
+      out.focus?.({preventScroll:true});
     } else {
       out.innerHTML = note('Catalog scan failed',message,'problem');
       if($('intro')) $('intro').hidden = Boolean(authenticatedShop);
@@ -440,6 +441,7 @@ function downloadLlms(){
   downloadFile('llms.txt', lastLlms, 'text/plain;charset=utf-8');
 }
 function saveReport(){
+  if(!currentReport) return;
   const { next_cursor, ...report } = currentReport;
   const filename = report.sample ? 'sample-scan' : report.store_domain + '-scan-' + (currentPage+1);
   downloadFile(filename + '.json',JSON.stringify(report,null,2),'application/json');
@@ -466,14 +468,31 @@ async function pingEmbeddedSession(){
 window.addEventListener('DOMContentLoaded', async () => {
   const art = document.querySelector('.art');
   const motion = matchMedia('(prefers-reduced-motion: no-preference) and (pointer:fine)');
-  art.addEventListener('pointermove', (event) => {
-    if(!motion.matches) return;
-    const area = art.getBoundingClientRect();
-    const position = (event.clientY - area.top) / area.height - .5;
-    art.style.setProperty('--scan-y',(position*50).toFixed(1) + 'px');
-    art.style.setProperty('--lift',(-position*6).toFixed(1) + 'px');
-  });
-  art.addEventListener('pointerleave', () => { art.style.removeProperty('--scan-y');art.style.removeProperty('--lift'); });
+  if(art){
+    let artRect = null, artRaf = 0, artY = 0;
+    const clearArtRect = () => { artRect = null; };
+    window.addEventListener('scroll', clearArtRect, { passive: true });
+    window.addEventListener('resize', clearArtRect, { passive: true });
+    art.addEventListener('pointerenter', () => { if(motion.matches) artRect = art.getBoundingClientRect(); });
+    art.addEventListener('pointermove', (event) => {
+      if(!motion.matches) return;
+      artY = event.clientY;
+      if(artRaf) return;
+      artRaf = requestAnimationFrame(() => {
+        artRaf = 0;
+        const area = artRect || (artRect = art.getBoundingClientRect());
+        if(!area.height) return;
+        const position = (artY - area.top) / area.height - .5;
+        art.style.setProperty('--scan-y',(position*50).toFixed(1) + 'px');
+        art.style.setProperty('--lift',(-position*6).toFixed(1) + 'px');
+      });
+    });
+    art.addEventListener('pointerleave', () => {
+      if(artRaf){ cancelAnimationFrame(artRaf); artRaf = 0; }
+      artRect = null;
+      art.style.removeProperty('--scan-y');art.style.removeProperty('--lift');
+    });
+  }
   $('shop').addEventListener('input', () => {
     $('shop').removeAttribute('aria-invalid');
     if(!authenticatedShop && !isScanning && $('out').innerHTML){
@@ -491,11 +510,14 @@ window.addEventListener('DOMContentLoaded', async () => {
   const embedded = params.has('host') || params.has('embedded') || params.has('id_token');
   if(embedded){
     $('authStatus').textContent = 'Checking session…';
-    if(await pingEmbeddedSession()){ refreshBillingStatus(); runScan(); return; }
+    if(await pingEmbeddedSession()){ await refreshBillingStatus(); runScan(); return; }
   }
-  if(await refreshBillingStatus()){ runScan(); return; }
+  const shouldCheckBilling = embedded || location.pathname.startsWith('/app') || params.has('shop');
+  if(shouldCheckBilling && await refreshBillingStatus()){ runScan(); return; }
   if(embedded) setTimeout(async () => {
-    if(await pingEmbeddedSession()){ refreshBillingStatus(); runScan(); return; }
+    if(authenticatedShop) return;
+    if(await pingEmbeddedSession()){ await refreshBillingStatus(); runScan(); return; }
+    if(authenticatedShop) return;
     $('authStatus').innerHTML = ico('globe', 'ico-xs') + 'Public storefront';
     $('shopHint').textContent = 'Session unavailable. Reopen in Shopify Admin to check private barcodes.';
   },1000);

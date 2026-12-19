@@ -1,6 +1,6 @@
 {
   "name": "ultrathink-shopify-geo-recall",
-  "version": "1.8.2",
+  "version": "1.8.3",
   "scripts": {
     "test:offline": "node --test test_catalog.mjs test_recovery.mjs",
     "test": "node --test test_catalog.mjs test_recovery.mjs && node test_shopify_app.mjs"

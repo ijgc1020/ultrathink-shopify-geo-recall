@@ -75,20 +75,43 @@ function formatPlanPrice(amount, currencyCode, interval) {
   return code === 'USD' ? `$${amount.toFixed(2)}${suffix}` : `${code} ${amount.toFixed(2)}${suffix}`;
 }
 
+async function fetchAdminGraphql(shop, accessToken, apiVersion, payload) {
+  const url = `https://${shop}/admin/api/${apiVersion}/graphql.json`;
+  const body = JSON.stringify(payload);
+  const headers = { 'content-type': 'application/json', 'x-shopify-access-token': accessToken };
+  const signal = AbortSignal.timeout(ADMIN_GRAPHQL_TIMEOUT_MS);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const resp = await fetch(url, { method: 'POST', redirect: 'error', headers, body, signal });
+    const retryableHttp = resp.status === 429 || resp.status === 502 || (resp.status === 503 && resp.headers.has('retry-after'));
+    if (retryableHttp && attempt === 0) {
+      const ra = Number(resp.headers.get('retry-after'));
+      const waitMs = Number.isFinite(ra) && ra > 0 ? Math.min(1500, Math.round(ra * 1000)) : 250;
+      cancelBody(resp);
+      await new Promise((r) => setTimeout(r, waitMs));
+      continue;
+    }
+    if (!resp.ok) return { ok: false, status: resp.status, resp, json: null };
+    const json = await resp.json();
+    const throttled = Array.isArray(json?.errors) && json.errors.length > 0 &&
+      json.errors.every((e) => e?.extensions?.code === 'THROTTLED');
+    if (throttled && attempt === 0) {
+      await new Promise((r) => setTimeout(r, 300));
+      continue;
+    }
+    return { ok: true, status: resp.status, resp, json };
+  }
+  return { ok: false, status: 503, resp: null, json: null };
+}
+
 /** Query active Managed Pricing / Billing API subscriptions via Shopify Admin GraphQL. */
 export async function fetchActiveAppSubscriptions(shop, accessToken, apiVersion = DEFAULT_API_VERSION) {
-  const resp = await fetch(`https://${shop}/admin/api/${apiVersion}/graphql.json`, {
-    method: 'POST', redirect: 'error',
-    headers: { 'content-type': 'application/json', 'x-shopify-access-token': accessToken },
-    body: JSON.stringify({ query: ACTIVE_SUBS_QUERY }),
-    signal: AbortSignal.timeout(ADMIN_GRAPHQL_TIMEOUT_MS),
-  });
-  if (!resp.ok) {
-    const err = new Error(`Shopify subscription query failed (${resp.status})`);
-    err.status = resp.status;
+  const { ok, status, resp, json } = await fetchAdminGraphql(shop, accessToken, apiVersion, { query: ACTIVE_SUBS_QUERY });
+  if (!ok) {
+    cancelBody(resp);
+    const err = new Error(`Shopify subscription query failed (${status})`);
+    err.status = status;
     throw err;
   }
-  const json = await resp.json();
   if (Array.isArray(json?.errors) && json.errors.length) {
     throw new Error(`Shopify subscription GraphQL error: ${json.errors.map((e) => e?.message || 'GraphQL error').join('; ')}`);
   }
@@ -141,7 +164,10 @@ async function postShopifyOAuthToken(shop, body, errLabel) {
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(ADMIN_GRAPHQL_TIMEOUT_MS),
   });
-  if (!resp.ok) throw new Error(`${errLabel} failed (${resp.status})`);
+  if (!resp.ok) {
+    cancelBody(resp);
+    throw new Error(`${errLabel} failed (${resp.status})`);
+  }
   const data = await resp.json();
   if (!data?.access_token) throw new Error(`${errLabel} returned no access_token`);
   return data.access_token;
@@ -170,17 +196,16 @@ export function exchangeOAuthCode(shop, code, apiKey, apiSecret) {
 
 /** A single page. The Worker verifies the session and plan before accepting continuation requests. */
 async function fetchAdminPage(shop, accessToken, apiVersion, after = null) {
-  const response = await fetch(`https://${shop}/admin/api/${apiVersion}/graphql.json`, {
-    method: 'POST', redirect: 'error',
-    headers: { 'content-type': 'application/json', 'x-shopify-access-token': accessToken },
-    body: JSON.stringify({ query: ADMIN_PRODUCTS_QUERY, variables: { after } }),
-    signal: AbortSignal.timeout(ADMIN_GRAPHQL_TIMEOUT_MS),
+  const { ok, status, resp, json: data } = await fetchAdminGraphql(shop, accessToken, apiVersion, {
+    query: ADMIN_PRODUCTS_QUERY,
+    variables: { after },
   });
-  if (response.status !== 200) {
-    cancelBody(response);
-    throw new Error('Shopify Admin could not load products');
+  if (!ok || status !== 200) {
+    cancelBody(resp);
+    const err = new Error('Shopify Admin could not load products');
+    err.status = status;
+    throw err;
   }
-  const data = await response.json();
   const connection = data?.data?.products;
   if (data.partial || data.error || (data.errors && (!Array.isArray(data.errors) || data.errors.length)) ||
       !Array.isArray(connection?.edges) || connection.edges.some(({ node }) =>
@@ -198,7 +223,7 @@ async function fetchAdminPage(shop, accessToken, apiVersion, after = null) {
     })),
   }));
   const nextCursor = connection.pageInfo?.hasNextPage ? connection.pageInfo.endCursor : null;
-  return { products, nextCursor, catalogSource: 'shopify_admin_graphql', prodStatus: response.status };
+  return { products, nextCursor, catalogSource: 'shopify_admin_graphql', prodStatus: status };
 }
 
 export async function fetchAdminProducts(shop, accessToken, apiVersion = DEFAULT_API_VERSION) {
@@ -286,6 +311,15 @@ function productSitemapPath(xml, domain) {
   return null;
 }
 
+function decodeXmlEntities(value) {
+  return value
+    .replace(/&apos;|&#39;/g, "'")
+    .replace(/&quot;/g, '"')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
 function parseProductsFromSitemap(xml, domain) {
   const seen = new Set();
   const out = [];
@@ -297,8 +331,8 @@ function parseProductsFromSitemap(xml, domain) {
     try { handle = decodeURIComponent(path[1]); } catch { continue; }
     if (!publishable({ handle }) || seen.has(handle)) continue;
     seen.add(handle);
-    const title = block.match(/<image:title>([\s\S]*?)<\/image:title>/i)?.[1]
-      ?.replace(/<!\[CDATA\[|\]\]>/g, '').replace(/&amp;/g, '&').trim().slice(0, 512);
+    const rawTitle = block.match(/<image:title>([\s\S]*?)<\/image:title>/i)?.[1]?.replace(/<!\[CDATA\[|\]\]>/g, '');
+    const title = rawTitle ? decodeXmlEntities(rawTitle).trim().slice(0, 512) : '';
     out.push({ id: handle, handle, title: title || handle.replace(/-/g, ' '), vendor: '', variants: [] });
     if (out.length >= MAX_SITEMAP_PRODUCTS) break;
   }
@@ -306,24 +340,28 @@ function parseProductsFromSitemap(xml, domain) {
 }
 
 async function sitemapCatalog(domain, prodStatus) {
-  const index = await getPublicFile(domain, '/sitemap.xml', XML_ACCEPT).catch(() => null);
+  const indexRes = await getPublicFile(domain, '/sitemap.xml', XML_ACCEPT).catch(() => null);
+  const index = indexRes?.response;
+  const host = indexRes?.host || domain;
   let path = '/sitemap_products_1.xml';
   let products = [];
   if (index?.ok) {
     const xml = await readBoundedText(index, MAX_SITEMAP_BYTES).catch(() => '');
-    products = parseProductsFromSitemap(xml, domain);
-    path = productSitemapPath(xml, domain);
+    products = parseProductsFromSitemap(xml, host);
+    path = productSitemapPath(xml, host);
   } else {
     cancelBody(index);
     if (![404, 410].includes(index?.status)) return null;
   }
   if (!products.length && path) {
-    const sitemap = await getPublicFile(domain, path, XML_ACCEPT).catch(() => null);
+    const sitemapRes = await getPublicFile(host, path, XML_ACCEPT).catch(() => null);
+    const sitemap = sitemapRes?.response;
     if (!sitemap?.ok) {
       cancelBody(sitemap);
       return null;
     }
-    products = parseProductsFromSitemap(await readBoundedText(sitemap, MAX_SITEMAP_BYTES).catch(() => ''), domain);
+    const finalHost = sitemapRes?.host || host;
+    products = parseProductsFromSitemap(await readBoundedText(sitemap, MAX_SITEMAP_BYTES).catch(() => ''), finalHost);
   }
   return products.length ? { products, catalogSource: 'sitemap_products_xml', prodStatus } : null;
 }
@@ -336,7 +374,7 @@ async function getPublicFile(domain, path, accept) {
     const response = await fetch(url.href, {
       redirect: 'manual', signal, headers: { 'accept-language': 'en-US,en;q=0.9', accept },
     });
-    if (![301, 302, 303, 307, 308].includes(response.status)) return response;
+    if (![301, 302, 303, 307, 308].includes(response.status)) return { response, host: url.hostname };
     cancelBody(response);
     const location = response.headers.get('location');
     if (!location) return null;
@@ -360,14 +398,15 @@ async function fetchCatalog(domain, options) {
   if (options.accessToken) {
     try {
       return await fetchAdminPage(domain, options.accessToken, options.apiVersion || DEFAULT_API_VERSION, options.after);
-    } catch {
+    } catch (err) {
       // A public fallback would look like a completed admin scan while hiding variants and barcodes.
       throw Object.assign(new Error('Shopify Admin could not load this catalog. Reopen the app in Shopify and try again.'), {
         code: 'ADMIN_CATALOG_UNAVAILABLE',
+        ...(err?.status ? { status: err.status } : {}),
       });
     }
   }
-  const response = await getPublicFile(domain, '/products.json?limit=' + PUBLIC_PRODUCT_LIMIT, 'application/json').catch(() => null);
+  const response = (await getPublicFile(domain, '/products.json?limit=' + PUBLIC_PRODUCT_LIMIT, 'application/json').catch(() => null))?.response;
   const prodStatus = response?.status || 0;
   if (prodStatus === 200 && !response.headers.has('content-range')) {
     try {
@@ -394,7 +433,7 @@ async function fetchCatalog(domain, options) {
 }
 
 async function checkFile(domain, path, accept, maxBytes, valid) {
-  const response = await getPublicFile(domain, path, accept).catch(() => null);
+  const response = (await getPublicFile(domain, path, accept).catch(() => null))?.response;
   if (!response?.ok) {
     cancelBody(response);
     return [404, 410].includes(response?.status) ? 'missing' : 'unavailable';
@@ -412,9 +451,31 @@ function validUcp(text) {
   } catch { return false; }
 }
 
+const STORE_META_CACHE = new Map();
+const STORE_META_TTL_MS = 300_000;
+const STORE_META_MAX = 128;
+
+function saveStoreMeta(domain, llms, ucp) {
+  const now = Date.now();
+  if (STORE_META_CACHE.size >= STORE_META_MAX) {
+    for (const [k, v] of STORE_META_CACHE) if (v.expMs <= now) STORE_META_CACHE.delete(k);
+    if (STORE_META_CACHE.size >= STORE_META_MAX) STORE_META_CACHE.delete(STORE_META_CACHE.keys().next().value);
+  }
+  STORE_META_CACHE.set(domain, { llms, ucp, expMs: now + STORE_META_TTL_MS });
+}
+
 export async function scanShopifyStore(rawDomain, options = {}, ctx = null) {
   const domain = sanitizeStoreDomain(rawDomain);
-  const catalog = await fetchCatalog(domain, options);
+  const isProNextPage = Boolean(options.after) && Boolean(options.accessToken);
+  let catalog;
+  let prefetchedSnapshot = null;
+  if (isProNextPage) {
+    prefetchedSnapshot = recallSnapshot(ctx);
+    prefetchedSnapshot.catch(() => {});
+    catalog = await fetchCatalog(domain, options);
+  } else {
+    catalog = await fetchCatalog(domain, options);
+  }
   if (catalog.catalogSource === 'none') {
     const denied = DENIED.has(catalog.prodStatus);
     return {
@@ -432,12 +493,17 @@ export async function scanShopifyStore(rawDomain, options = {}, ctx = null) {
     const empty = buildScanReport({ domain, ...catalog, records: [], sources: [], llms: 'unavailable', ucp: 'unavailable' });
     return { ...empty, ai_shopping_geo_score: null, score_breakdown: null, recall_alerts_count: null };
   }
+  const cachedMeta = isProNextPage ? STORE_META_CACHE.get(domain) : null;
+  const warmMeta = cachedMeta && cachedMeta.expMs > Date.now() ? cachedMeta : null;
   const [llms, ucp, { records, sources }] = await Promise.all([
-    checkFile(domain, '/llms.txt', 'text/plain,text/markdown', MAX_LLMS_BYTES,
+    warmMeta && warmMeta.llms !== 'unavailable' ? warmMeta.llms : checkFile(domain, '/llms.txt', 'text/plain,text/markdown', MAX_LLMS_BYTES,
       (text) => /^#\s+\S/m.test(text.trim()) && !/<(?:html|!doctype|head|body)\b/i.test(text.slice(0, 400))),
-    checkFile(domain, '/.well-known/ucp', 'application/json', MAX_MANIFEST_BYTES, validUcp),
-    recallSnapshot(ctx),
+    warmMeta && warmMeta.ucp !== 'unavailable' ? warmMeta.ucp : checkFile(domain, '/.well-known/ucp', 'application/json', MAX_MANIFEST_BYTES, validUcp),
+    prefetchedSnapshot || recallSnapshot(ctx),
   ]);
+  if (!isProNextPage && catalog.catalogSource === 'shopify_admin_graphql' && (llms !== 'unavailable' || ucp !== 'unavailable')) {
+    saveStoreMeta(domain, llms, ucp);
+  }
 
   return buildScanReport({ domain, ...catalog, records, sources, llms, ucp });
 }

@@ -520,7 +520,7 @@ await withMockFetch(
   },
 );
 
-// Token-exchange in-isolate cache deduplicates parallel Bearer requests on page load
+// Token-exchange in-isolate cache reuses resolved token across sequential Bearer requests (no cross-request pending Promise)
 let tokenExchangeCalls = 0;
 await withMockFetch(
   async (u) => {
@@ -547,10 +547,8 @@ await withMockFetch(
     return new Response('', { status: 404 });
   },
   async () => {
-    const [b1, b2] = await Promise.all([
-      call('/api/billing/status', { headers: { authorization: `Bearer ${validJwt}` } }),
-      call('/api/billing/status', { headers: { authorization: `Bearer ${validJwt}` } }),
-    ]);
+    const b1 = await call('/api/billing/status', { headers: { authorization: `Bearer ${validJwt}` } });
+    const b2 = await call('/api/billing/status', { headers: { authorization: `Bearer ${validJwt}` } });
     assert.equal(tokenExchangeCalls, 1, `Expected 1 token exchange call, got ${tokenExchangeCalls}`);
     const j1 = await b1.json();
     const j2 = await b2.json();
@@ -650,4 +648,4 @@ await withMockFetch(
   },
 );
 
-console.log(`PASS Shopify GEO & Recall Shield v1.8.2: CSP+AppBridge=PASS, ManagedPricing=PASS, JWT+AESGCM+CSRF=PASS, GDPR=200/401/405/413, GTINMatch=PASS, BillingAuth+SubMocks=PASS, StaticCache=200/304, SitemapCap=25, LiveScan=${scan.products_scanned} products, Recalls=${scan.global_recalls_checked}`);
+console.log(`PASS Shopify GEO & Recall Shield v1.8.3: CSP+AppBridge=PASS, ManagedPricing=PASS, JWT+AESGCM+CSRF=PASS, GDPR=200/401/405/413, GTINMatch=PASS, BillingAuth+SubMocks=PASS, StaticCache=200/304, SitemapCap=25, LiveScan=${scan.products_scanned} products, Recalls=${scan.global_recalls_checked}`);

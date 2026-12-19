@@ -60,10 +60,13 @@ function parseMerchantProducts(text){
     if(row[vendor] && product.vendor && row[vendor] !== product.vendor) throw new Error('Conflicting vendors for the same handle in CSV record ' + record + '.');
     if(!product.vendor && row[vendor]) product.vendor = row[vendor];
     if(!row[barcode] && !row[sku]) continue;
+    const rawBarcode = (row[barcode] || '').replace(/^'(?=\d)/, '');
+    const code = csvMatcher.numericIdentifier(rawBarcode);
+    const skuCode = csvMatcher.numericIdentifier(row[sku]);
+    if(rawBarcode && !code) invalidCodes++;
+    if(!code && !skuCode) continue;
     if(product.variants.length === CSV_MAX_VARIANTS){ omitted++; continue; }
-    const code = csvMatcher.numericIdentifier(row[barcode]);
-    if(row[barcode] && !code) invalidCodes++;
-    product.variants.push({barcode:code, sku:csvMatcher.numericIdentifier(row[sku])});
+    product.variants.push({barcode:code, sku:skuCode});
   }
   if(!groups.size) throw new Error('No products found. Choose a Shopify product export with data rows.');
   return {products:[...groups.values()], omitted, invalidCodes};
@@ -108,7 +111,7 @@ async function checkLocalCsv(input){
   currentReport = null;
   lastLlms = '';
   setScanBusy(true);
-  $('scanBtn').textContent = 'Reviewing CSV…';
+  $('scanBtn').innerHTML = ico('spinner','ico spin') + 'Reviewing CSV…';
   out.innerHTML = '<div class="skel-wrap" role="status">Reading the CSV on this device…</div>';
   try{
     if(!file.size || file.size > CSV_LIMIT_BYTES) throw new Error('Choose a nonempty Shopify CSV up to 2 MB.');
@@ -127,7 +130,7 @@ async function checkLocalCsv(input){
     out.innerHTML = note('CSV review unavailable',message,'problem');
   }finally{
     setScanBusy(false);
-    out.focus?.();
+    out.focus?.({preventScroll:true});
     out.querySelector?.('.report-top')?.scrollIntoView({block:'nearest'});
   }
 }

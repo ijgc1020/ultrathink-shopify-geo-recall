@@ -120,7 +120,7 @@ async function browser(request){
     return elements.get(id);
   }
   const init=new Function('document','window','fetch','setTimeout','clearTimeout',script+
-    '\nreturn {parseMerchantProducts,csvMatcher,csvReview,checkLocalCsv,clearLocalReport,runScan};');
+    '\nreturn {parseMerchantProducts,csvMatcher,csvReview,checkLocalCsv,clearLocalReport,runScan,showReport,renderCoverage,saveReport};');
   return {...init({getElementById:el},{addEventListener(){}},request,()=>1,()=>{}),el};
 }
 
@@ -230,12 +230,90 @@ test('source table distinguishes empty results from outages and keeps labels for
   const sample=c.parseMerchantProducts('Handle,Title\nsample,Cup');
   const feed={name:'CPSC',available:false,notices:0,with_barcodes:0};
   const display=()=>c.csvReview(sample,{records:[notice],sources:[...snapshot.sources,feed]});
-  assert.match(display(),/Partial recall screening/);
-  assert.match(display(),/Could not load CPSC/);
-  assert.match(display(),/coverage-table/);
-  assert.match(display(),/coverage-label/);
-  assert.match(display(),/Unavailable/);
+  const html = display();
+  assert.match(html,/Partial recall screening/);
+  assert.match(html,/Could not load CPSC/);
+  assert.match(html,/coverage-table/);
+  assert.match(html,/coverage-label/);
+  assert.match(html,/Unavailable/);
+  // Explicit ARIA roles on stacked .coverage-table and no duplicate aria-label on wrapper
+  assert.match(html,/<div class="table coverage-table" tabindex="0"><table role="table" aria-label="Recall sources">/);
+  assert.match(html,/<thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">/);
+  assert.match(html,/<tbody role="rowgroup"><tr role="row"><td role="cell">/);
   feed.available=true;
   assert.match(display(),/No usable notices from CPSC/);
   assert.doesNotMatch(display(),/Could not load CPSC/);
+  // No duplicate "Try again later." when feeds are unavailable
+  const down = c.renderCoverage({
+    global_recalls_checked: 0, products_with_barcodes: 1,
+    recall_sources: [{ name: 'RappelConso', available: false, notices: 0, with_barcodes: 0 }],
+  }, []);
+  assert.match(down, /No usable notices were returned\. Could not load RappelConso\. Retry later\./);
+  assert.doesNotMatch(down, /Try again later\./);
+  // Singular vs plural skipped product notice, type="button" on report actions, and safe saveReport() when null
+  assert.doesNotThrow(() => c.saveReport());
+  c.showReport({
+    store_domain: 'fixture.example', catalog_source: 'products_json', products_scanned: 1,
+    products_with_barcodes: 1, global_recalls_checked: 1, skipped_products: 1,
+    ai_shopping_geo_score: 50, recall_alerts: [], recall_sources: snapshot.sources,
+    generated_llms_txt: '# fixture.example\n',
+  }, 0);
+  const oneSkipped = c.el('out').innerHTML;
+  assert.match(oneSkipped, /1 incomplete product record was excluded\./);
+  assert.match(oneSkipped, /<button type="button" class="btn btn-sm" onclick="saveReport\(\)">/);
+  assert.match(oneSkipped, /<button type="button" class="btn btn-sm" onclick="copyLlms\(this\)">/);
+  assert.match(oneSkipped, /<button type="button" class="btn btn-sm" onclick="downloadLlms\(\)">/);
+});
+
+test('CSV strips single leading apostrophe before digits and ignores alphanumeric SKUs for 10-variant cap', async () => {
+  const c = await browser();
+  // Leading single apostrophe before digits is stripped cleanly; double apostrophe and alpha text stay invalid
+  const apoCsv = 'Handle,Title,Variant Barcode,Variant SKU\n'
+    + "item-a,Flask,'0123456789012,\n"
+    + "item-b,Cup,''0123456789012,\n"
+    + "item-c,Mug,'abc,\n";
+  const parsed = c.parseMerchantProducts(apoCsv);
+  assert.equal(parsed.products[0].variants.length, 1);
+  assert.equal(parsed.products[0].variants[0].barcode, barcode);
+  assert.equal(parsed.invalidCodes, 2);
+  assert.equal(c.csvMatcher.matchCatalogRecalls(parsed.products, snapshot.records)[0].match_kind, 'barcode');
+
+  // 10 alphanumeric SKUs must NOT consume the 10-variant cap and drop variant 11's recalled barcode
+  const multiSkuRows = Array.from({ length: 10 }, (_, i) => `shirt,Tee,,SHIRT-BLK-${i}`).join('\n');
+  const multiCsv = `Handle,Title,Variant Barcode,Variant SKU\n${multiSkuRows}\nshirt,Tee,'${barcode},SHIRT-BLK-10\n`;
+  const multi = c.parseMerchantProducts(multiCsv);
+  assert.equal(multi.omitted, 0);
+  assert.equal(multi.invalidCodes, 0);
+  assert.equal(multi.products[0].variants.length, 1);
+  assert.equal(multi.products[0].variants[0].barcode, barcode);
+  assert.equal(c.csvMatcher.matchCatalogRecalls(multi.products, snapshot.records)[0].match_kind, 'barcode');
+});
+
+test('CSV busy state preserves spinner icon during checkLocalCsv', async () => {
+  let busyHtml = '';
+  const c = await browser(async () => {
+    busyHtml = c.el('scanBtn').innerHTML;
+    return Response.json(snapshot);
+  });
+  await c.checkLocalCsv({ files: [new Blob([csv])], value: 'products.csv' });
+  assert(busyHtml.includes('ico spin') && busyHtml.includes('Reviewing CSV…'), `Expected spinner icon during CSV review, got: ${busyHtml}`);
+});
+
+test('sitemap decodes XML entities safely (amp last) and follows post-redirect storefront host', async (t) => {
+  const indexXml = '<sitemapindex><sitemap><loc>https://custom.example/sitemap_products_1.xml</loc></sitemap></sitemapindex>';
+  const prodXml = '<urlset><url><loc>https://custom.example/products/mug</loc>'
+    + '<image:title>Kids&apos; &quot;Blue &amp; Green&quot; &lt;Cup&gt; &#39;XL&#39; &amp;quot;</image:title></url></urlset>';
+  t.mock.method(globalThis, 'fetch', async (raw) => {
+    const u = new URL(raw);
+    if (u.hostname === 'fixture.example' && u.pathname === '/sitemap.xml') {
+      return Response.redirect('https://custom.example/sitemap.xml', 301);
+    }
+    if (u.hostname === 'custom.example' && u.pathname === '/sitemap.xml') return new Response(indexXml);
+    if (u.hostname === 'custom.example' && u.pathname === '/sitemap_products_1.xml') return new Response(prodXml);
+    return failed(404);
+  });
+  const d = await (await call()).json();
+  assert.equal(d.catalog_source, 'sitemap_products_xml');
+  assert.equal(d.products_scanned, 1);
+  assert.equal(d.product_checks[0].title, `Kids' "Blue & Green" <Cup> 'XL' &quot;`);
 });

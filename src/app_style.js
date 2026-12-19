@@ -20,13 +20,13 @@ h2 {font-size:24px;letter-spacing:-.024em}
 h3 {font-size:18px;letter-spacing:-.015em}
 p {text-wrap:pretty}
 strong,b {font-weight:600}
-code,.mono,.number {font-family:"Cascadia Mono",Consolas,monospace;font-size:.96em}
+code,.number {font-family:"Cascadia Mono",Consolas,monospace;font-size:.96em}
 small,.small {font-size:13px;color:var(--muted)}
-.ico,.ico-xs,.ico-lg {display:inline-block;width:18px;height:18px;flex:none;vertical-align:middle}
+.ico,.ico-xs,.ico-lg {display:inline-block;width:18px;height:18px;flex:none;vertical-align:middle;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
 .ico-xs {width:16px;height:16px}
 .ico-lg {width:28px;height:28px}
 .wrap {max-width:960px;width:calc(100% - 2 * var(--edge));margin:auto;padding:max(20px,env(safe-area-inset-top)) 0 max(24px,env(safe-area-inset-bottom))}
-.row,.bar,.group,.btn,.link,.session,.badge,.brand,.summary,.inline-notice {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.row,.bar,.group,.btn,.link,.session,.badge,.brand,.inline-notice {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .bar {gap:16px;justify-content:space-between}
 .group {gap:16px}
 .header,.foot {font-size:14px}
@@ -88,7 +88,7 @@ dialog .btn {min-width:0;flex:auto}
 .report {margin-top:24px;animation:enter .28s var(--ease)}
 .report-top {margin-bottom:16px}
 .report-top h2 {margin:4px 0}
-.report-top .small,.hint,.field-note {color:var(--muted);font-size:14px}
+.report-top .small,.hint {color:var(--muted);font-size:14px}
 .kpi {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));border-block:1px solid var(--line);margin:20px 0}
 .cell {min-width:0;padding:20px 12px}
 .cell:first-child {padding-left:0}
@@ -98,7 +98,6 @@ dialog .btn {min-width:0;flex:auto}
 .meter i {display:block;height:100%;width:var(--percentage);background:repeating-linear-gradient(to right,var(--accent) 0 3px,transparent 3px 6px);transform-origin:left;animation:score .4s var(--ease)}
 .good,.active .badge {color:var(--accent)}
 .warn {color:var(--warn)}
-.bad {color:var(--err)}
 .note,.alert {padding:16px 20px;background:var(--well);border-radius:8px;font-size:14px}
 .note {margin-top:16px;border-left:3px solid var(--accent)}
 .note.caution {border-color:var(--warn)}
@@ -117,6 +116,7 @@ details[open] > div {animation:enter .2s var(--ease);padding-bottom:20px}
 table {border-collapse:collapse;width:100%;font-size:14px}
 th,td {font-weight:400;padding:8px;text-align:right;border-top:1px solid var(--line)}
 th {font-size:13px;color:var(--muted)}
+th,td:not(:first-child) {overflow-wrap:normal}
 :is(th,td):first-child {text-align:left;padding-left:0}
 :is(th,td):last-child {padding-right:0}
 tr:hover td {background:rgba(255,255,255,.035)}
@@ -203,7 +203,8 @@ pre {border-radius:8px;background:var(--well);padding:16px;max-height:240px;over
  .billing {padding:28px 0}
  .plan .btn {align-self:stretch}
  .btn-sm,.link {min-height:44px}
- .toast {bottom:16px}
+ .header a,.foot a,.alert a,.pages a {display:inline-flex;align-items:center;min-height:44px}
+ .toast {bottom:max(16px,env(safe-area-inset-bottom))}
 }
 @media (max-width:380px) {
  .header .group {width:100%;justify-content:space-between}
