@@ -39,18 +39,53 @@ const CLEAR_SESSION_COOKIE = `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Secure;
 const BASE_SEC_HEADERS = {
   'x-content-type-options': 'nosniff',
   'referrer-policy': 'strict-origin-when-cross-origin',
+  'strict-transport-security': 'max-age=31536000; includeSubDomains',
+  'permissions-policy': 'camera=(), microphone=(), geolocation=()',
 };
+const ALLOWED_CORS_ORIGINS = new Set([
+  'https://app.eurocompliancestudio.com',
+  'https://admin.shopify.com',
+  'https://eurocompliancestudio.com',
+]);
+const ROBOTS_TXT = [
+  'User-agent: *',
+  'Allow: /',
+  'Disallow: /app',
+  'Disallow: /api/',
+  'Disallow: /auth/',
+  'Disallow: /webhooks/',
+  'Disallow: /proof-billing.png',
+  'Sitemap: https://app.eurocompliancestudio.com/sitemap.xml',
+  '',
+].join('\n');
+const SITEMAP_XML = [
+  '<?xml version="1.0" encoding="UTF-8"?>',
+  '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+  '  <url>',
+  '    <loc>https://app.eurocompliancestudio.com/</loc>',
+  '  </url>',
+  '</urlset>',
+  '',
+].join('\n');
 
 const tokenExchangeCache = new Map();
 
-function json(data, status = 200, extraHeaders = {}) {
+function corsHeaders(request) {
+  const origin = request?.headers?.get('origin');
+  if (origin && ALLOWED_CORS_ORIGINS.has(origin)) {
+    return { 'access-control-allow-origin': origin, vary: 'Origin' };
+  }
+  return { vary: 'Origin' };
+}
+
+function json(data, status = 200, extraHeaders = {}, request = null) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       'content-type': 'application/json; charset=utf-8',
-      'access-control-allow-origin': '*',
       'cache-control': 'no-store',
       ...BASE_SEC_HEADERS,
+      ...corsHeaders(request),
       ...extraHeaders,
     },
   });
@@ -65,7 +100,7 @@ function normalizeShopParam(raw) {
 function buildEmbeddedCsp(shopParam) {
   const safeShop = isValidShopDomain(shopParam) ? shopParam.toLowerCase() : '';
   const ancestors = safeShop ? `https://${safeShop} https://admin.shopify.com` : 'https://admin.shopify.com';
-  return `frame-ancestors ${ancestors};`;
+  return `frame-ancestors ${ancestors}; base-uri 'self'; object-src 'none'; form-action 'self' https://admin.shopify.com; upgrade-insecure-requests;`;
 }
 
 function startOAuthRedirect(origin, shop, clientId) {
@@ -140,7 +175,8 @@ async function proxyStaticAsset(request, ctx, cfg) {
             headers: {
               'content-range': `bytes */${buf.byteLength}`,
               'cache-control': cfg.cacheControl,
-              'x-content-type-options': 'nosniff',
+              ...BASE_SEC_HEADERS,
+              ...(cfg.extraHeaders || {}),
             },
           });
         }
@@ -165,7 +201,7 @@ async function proxyStaticAsset(request, ctx, cfg) {
       signal: controller.signal,
     });
   } catch {
-    return json({ error: cfg.errorMessage }, cfg.fallbackStatus);
+    return json({ error: cfg.errorMessage }, cfg.fallbackStatus, cfg.extraHeaders || {}, request);
   } finally {
     clearTimeout(timer);
   }
@@ -174,15 +210,25 @@ async function proxyStaticAsset(request, ctx, cfg) {
     const cr = upstream.headers.get('content-range');
     return new Response(null, {
       status: 416,
-      headers: { ...(cr ? { 'content-range': cr } : {}), 'cache-control': cfg.cacheControl, 'x-content-type-options': 'nosniff' },
+      headers: {
+        ...(cr ? { 'content-range': cr } : {}),
+        'cache-control': cfg.cacheControl,
+        ...BASE_SEC_HEADERS,
+        ...(cfg.extraHeaders || {}),
+      },
     });
   }
   if (!upstream.ok && upstream.status !== 206) {
     upstream.body?.cancel?.().catch?.(() => {});
-    return json({ error: cfg.errorMessage }, cfg.fallbackStatus);
+    return json({ error: cfg.errorMessage }, cfg.fallbackStatus, cfg.extraHeaders || {}, request);
   }
 
-  const headers = new Headers({ 'content-type': cfg.contentType, 'cache-control': cfg.cacheControl, 'x-content-type-options': 'nosniff' });
+  const headers = new Headers({
+    'content-type': cfg.contentType,
+    'cache-control': cfg.cacheControl,
+    ...BASE_SEC_HEADERS,
+    ...(cfg.extraHeaders || {}),
+  });
   if (cfg.acceptRanges) headers.set('accept-ranges', 'bytes');
   if (cfg.contentDisposition) headers.set('content-disposition', cfg.contentDisposition);
   for (const h of ['content-length', 'content-range', 'etag']) {
@@ -258,15 +304,15 @@ async function resolveAdminSession(request, env) {
 const APP_HTML_MEMO = new Map();
 const HTML_ENC = new TextEncoder();
 
-function renderAppHtmlBytes(clientId, defaultShop = '', managedPricingUrl = buildManagedPricingUrl(defaultShop), appHandle = DEFAULT_APP_HANDLE, includeAppBridge = true) {
-  const key = `${clientId}|${defaultShop}|${managedPricingUrl}|${appHandle}|${includeAppBridge ? '1' : '0'}`;
+function renderAppHtmlBytes(clientId, defaultShop = '', managedPricingUrl = buildManagedPricingUrl(defaultShop), appHandle = DEFAULT_APP_HANDLE, includeAppBridge = true, noindex = false) {
+  const key = `${clientId}|${defaultShop}|${managedPricingUrl}|${appHandle}|${includeAppBridge ? '1' : '0'}|${noindex ? '1' : '0'}`;
   let bytes = APP_HTML_MEMO.get(key);
   if (bytes) {
     APP_HTML_MEMO.delete(key);
     APP_HTML_MEMO.set(key, bytes);
     return bytes;
   }
-  const html = renderAppHtml(clientId, defaultShop, managedPricingUrl, appHandle, includeAppBridge);
+  const html = renderAppHtml(clientId, defaultShop, managedPricingUrl, appHandle, includeAppBridge, noindex);
   bytes = HTML_ENC.encode(html);
   if (APP_HTML_MEMO.size >= 64) APP_HTML_MEMO.delete(APP_HTML_MEMO.keys().next().value);
   APP_HTML_MEMO.set(key, bytes);
@@ -316,11 +362,31 @@ export default {
     const apiVersion = env?.SHOPIFY_API_VERSION || '2026-01';
     const appHandle = env?.SHOPIFY_APP_HANDLE || DEFAULT_APP_HANDLE;
 
+    const respond = (data, status = 200, extraHeaders = {}) => json(data, status, extraHeaders, request);
+
+    if (path === '/robots.txt' && (request.method === 'GET' || request.method === 'HEAD')) {
+      return new Response(request.method === 'HEAD' ? null : ROBOTS_TXT, {
+        headers: {
+          'content-type': 'text/plain; charset=utf-8',
+          'cache-control': 'public, max-age=3600',
+          ...BASE_SEC_HEADERS,
+        },
+      });
+    }
+    if (path === '/sitemap.xml' && (request.method === 'GET' || request.method === 'HEAD')) {
+      return new Response(request.method === 'HEAD' ? null : SITEMAP_XML, {
+        headers: {
+          'content-type': 'application/xml; charset=utf-8',
+          'cache-control': 'public, max-age=3600',
+          ...BASE_SEC_HEADERS,
+        },
+      });
+    }
     if (path === '/health') {
-      return json({
+      return respond({
         status: 'ok',
         app: 'ultrathink-shopify-geo-recall',
-        version: '1.8.3',
+        version: '1.8.4',
         domain: 'app.eurocompliancestudio.com',
         secret_configured: Boolean(String(env?.SHOPIFY_API_SECRET || '').trim()),
         billing_usd: env?.PRO_PRICE_USD || '14.00',
@@ -350,6 +416,7 @@ export default {
         contentDisposition: '',
         fallbackStatus: 404,
         errorMessage: 'Proof image unavailable',
+        extraHeaders: { 'x-robots-tag': 'noindex' },
       });
     }
     if (path === '/' || path === '/app' || (path.startsWith('/app/') && !path.startsWith('/app/webhooks/'))) {
@@ -368,21 +435,23 @@ export default {
       const safeDefault = /^[a-z0-9.-]+$/i.test(shopParam) ? shopParam : '';
       const managedPricingUrl = buildManagedPricingUrl(shopParam, appHandle);
       const includeAppBridge = path !== '/' || Boolean(shopParam || hasEmbedded || url.searchParams.has('host'));
-      return new Response(renderAppHtmlBytes(clientId, safeDefault, managedPricingUrl, appHandle, includeAppBridge), {
+      const noindex = path !== '/' || url.searchParams.has('shop') || url.searchParams.has('host') || url.searchParams.has('embedded') || url.searchParams.has('id_token');
+      return new Response(renderAppHtmlBytes(clientId, safeDefault, managedPricingUrl, appHandle, includeAppBridge, noindex), {
         headers: {
           'content-type': 'text/html; charset=utf-8',
           'cache-control': 'private, no-store',
           'content-security-policy': buildEmbeddedCsp(shopParam),
+          ...(noindex ? { 'x-robots-tag': 'noindex, nofollow' } : {}),
           ...BASE_SEC_HEADERS,
         },
       });
     }
     if (path === '/api/session-check' && request.method === 'GET') {
       const auth = request.headers.get('authorization') || '';
-      if (!auth.toLowerCase().startsWith('bearer ')) return json({ error: 'Missing Bearer session token', reason: 'missing_bearer' }, 401);
+      if (!auth.toLowerCase().startsWith('bearer ')) return respond({ error: 'Missing Bearer session token', reason: 'missing_bearer' }, 401);
       const res = await verifySessionTokenJwtDetailed(auth.slice(7).trim(), clientId, env?.SHOPIFY_API_SECRET || '');
-      if (!res.ok) return json({ error: 'Invalid session token', reason: res.reason }, 401);
-      return json({ ok: true, shop: res.shop, auth: 'app_bridge_jwt', managed_pricing_url: buildManagedPricingUrl(res.shop, appHandle) }, 200);
+      if (!res.ok) return respond({ error: 'Invalid session token', reason: res.reason }, 401);
+      return respond({ ok: true, shop: res.shop, auth: 'app_bridge_jwt', managed_pricing_url: buildManagedPricingUrl(res.shop, appHandle) }, 200);
     }
     if (path === '/api/billing/status' && request.method === 'GET') {
       const shopParam = normalizeShopParam(url.searchParams.get('shop'));
@@ -401,52 +470,57 @@ export default {
       };
       if (session?.shop && session?.accessToken) {
         try {
-          return json({ ...base, authenticated: true, shop: session.shop, ...(await fetchActiveAppSubscriptions(session.shop, session.accessToken, apiVersion)) });
+          return respond({ ...base, authenticated: true, shop: session.shop, ...(await fetchActiveAppSubscriptions(session.shop, session.accessToken, apiVersion)) });
         } catch (err) {
           if (err?.status === 401 && session.tokenCacheKey) tokenExchangeCache.delete(session.tokenCacheKey);
           const revoked = session.authMode === 'oauth_cookie' && err?.status === 401;
-          return json({ ...base, authenticated: err?.status !== 401, shop: session.shop, warning: err.message }, 200, revoked ? { 'set-cookie': CLEAR_SESSION_COOKIE } : {});
+          return respond({ ...base, authenticated: err?.status !== 401, shop: session.shop, warning: err.message }, 200, revoked ? { 'set-cookie': CLEAR_SESSION_COOKIE } : {});
         }
       }
-      return json(base);
+      return respond(base);
     }
     if (path === '/api/recall-snapshot' && request.method === 'GET') {
       const snapshot = await recallSnapshot(ctx);
-      return snapshot.records.length ? json(snapshot) : json({
+      return snapshot.records.length ? respond(snapshot) : respond({
         code: 'RECALL_SOURCES_UNAVAILABLE', error: 'No usable recall notices are available. Try again later.',
       }, 503);
     }
     if (path === '/api/scan' && request.method === 'GET') {
+      let session = null;
       try {
-        const session = await resolveAdminSession(request, env);
-        if (session?.error) return json({ error: session.error }, 401);
+        session = await resolveAdminSession(request, env);
+        if (session?.error) return respond({ error: session.error }, 401);
         if (url.searchParams.get('scope') === 'admin' && !session?.accessToken) {
-          return json({ error: 'The Admin session ended. Reopen this app in Shopify.' }, 401);
+          return respond({ error: 'The Admin session ended. Reopen this app in Shopify.' }, 401);
         }
         const shopTarget = session?.shop || url.searchParams.get('shop') || '';
         const after = url.searchParams.get('after') || null;
         if (after) {
-          if (!session?.accessToken) return json({ error: 'Open Shopify Admin to load another page.' }, 401);
-          if (after.length > 2048) return json({ error: 'Invalid catalog page.' }, 400);
+          if (!session?.accessToken) return respond({ error: 'Open Shopify Admin to load another page.' }, 401);
+          if (after.length > 2048) return respond({ error: 'Invalid catalog page.' }, 400);
+          let planRevoked = false;
           const plan = await fetchActiveAppSubscriptions(session.shop, session.accessToken, apiVersion).catch((err) => {
             if (err?.status === 401 && session.tokenCacheKey) tokenExchangeCache.delete(session.tokenCacheKey);
+            if (session.authMode === 'oauth_cookie' && err?.status === 401) planRevoked = true;
             return null;
           });
-          if (!plan) return json({ error: 'Could not verify your plan. Try again in Shopify.' }, 503);
-          if (!plan.is_pro) return json({ error: 'Additional catalog pages require an active Pro plan.' }, 403);
+          if (!plan) return respond({ error: 'Could not verify your plan. Try again in Shopify.' }, 503, planRevoked ? { 'set-cookie': CLEAR_SESSION_COOKIE } : {});
+          if (!plan.is_pro) return respond({ error: 'Additional catalog pages require an active Pro plan.' }, 403);
         }
         const res = await scanShopifyStore(shopTarget, { accessToken: session?.accessToken, apiVersion, after }, ctx);
-        return json(res, res.catalog_status === 'unavailable' ? 503 : 200);
+        return respond(res, res.catalog_status === 'unavailable' ? 503 : 200);
       } catch (err) {
         if (err?.status === 401 && session?.tokenCacheKey) tokenExchangeCache.delete(session.tokenCacheKey);
+        const revoked = session?.authMode === 'oauth_cookie' && err?.status === 401;
+        const extra = revoked ? { 'set-cookie': CLEAR_SESSION_COOKIE } : {};
         if (err.code === 'ADMIN_CATALOG_UNAVAILABLE') {
-          return json({ error: err.message, code: err.code, catalog_status: 'unavailable', screening_performed: false }, 503);
+          return respond({ error: err.message, code: err.code, catalog_status: 'unavailable', screening_performed: false }, 503, extra);
         }
-        return json({ error: err.message }, 400);
+        return respond({ error: err.message }, 400, extra);
       }
     }
     if (path === '/api/billing-preview' && request.method === 'GET') {
-      return json(buildBillingMutation(`${url.origin}/app`, env?.PRO_PRICE_USD || '14.00', env?.TRIAL_DAYS || 7), 200);
+      return respond(buildBillingMutation(`${url.origin}/app`, env?.PRO_PRICE_USD || '14.00', env?.TRIAL_DAYS || 7), 200);
     }
     if (path === '/api/billing/subscribe' && request.method === 'POST') {
       const secret = String(env?.SHOPIFY_API_SECRET || '').trim();
@@ -460,9 +534,9 @@ export default {
         const opened = sealed && secret ? await openTokenCookie(sealed, secret) : null;
         if (opened?.shop) shop = opened.shop;
       }
-      if (!shop) return json({ error: 'Shopify Admin authentication required for billing' }, 401);
+      if (!shop) return respond({ error: 'Shopify Admin authentication required for billing' }, 401);
       const managedPricingUrl = buildManagedPricingUrl(shop, appHandle);
-      return json({
+      return respond({
         ok: true,
         billing_mode: 'shopify_managed_pricing',
         shop,
@@ -473,23 +547,23 @@ export default {
     }
     if (path === '/auth' && request.method === 'GET') {
       const shop = normalizeShopParam(url.searchParams.get('shop'));
-      if (!isValidShopDomain(shop)) return json({ error: 'Invalid .myshopify.com shop domain' }, 400);
-      if (!clientId) return json({ error: 'SHOPIFY_API_KEY not configured' }, 503);
+      if (!isValidShopDomain(shop)) return respond({ error: 'Invalid .myshopify.com shop domain' }, 400);
+      if (!clientId) return respond({ error: 'SHOPIFY_API_KEY not configured' }, 503);
       return startOAuthRedirect(url.origin, shop, clientId);
     }
     if (path === '/auth/callback' && request.method === 'GET') {
       const shop = normalizeShopParam(url.searchParams.get('shop'));
-      if (!isValidShopDomain(shop)) return json({ error: 'Invalid shop domain' }, 400);
+      if (!isValidShopDomain(shop)) return respond({ error: 'Invalid shop domain' }, 400);
       const secret = String(env?.SHOPIFY_API_SECRET || '').trim();
       const ok = await verifyOAuthHmac(url.searchParams, secret);
-      if (!ok) return json({ error: 'Invalid Shopify OAuth HMAC signature' }, 401);
+      if (!ok) return respond({ error: 'Invalid Shopify OAuth HMAC signature' }, 401);
       const reqState = url.searchParams.get('state') || '';
       const cookieState = readCookie(request.headers.get('cookie') || '', STATE_COOKIE_NAME);
       const code = url.searchParams.get('code') || '';
       const isRealExchange = Boolean(code) && env?.SHOPIFY_TEST_MODE !== '1';
       const statesMatch = Boolean(cookieState && reqState) && timingSafeEqualStrings(cookieState, reqState);
       if (isRealExchange ? !statesMatch : Boolean(cookieState || reqState) && !statesMatch) {
-        return json({ error: 'OAuth state mismatch' }, 403, { 'set-cookie': CLEAR_STATE_COOKIE });
+        return respond({ error: 'OAuth state mismatch' }, 403, { 'set-cookie': CLEAR_STATE_COOKIE });
       }
       if (isRealExchange) {
         try {
@@ -503,30 +577,30 @@ export default {
           headers.append('set-cookie', CLEAR_STATE_COOKIE);
           return new Response(null, { status: 302, headers });
         } catch (err) {
-          return json({ error: err.message }, 502, { 'set-cookie': CLEAR_STATE_COOKIE });
+          return respond({ error: err.message }, 502, { 'set-cookie': CLEAR_STATE_COOKIE });
         }
       }
-      return json(
+      return respond(
         { status: 'oauth_hmac_verified', shop, next: `${url.origin}/app?shop=${encodeURIComponent(shop)}` },
         200,
         { 'set-cookie': CLEAR_STATE_COOKIE },
       );
     }
     if (path === '/webhooks/compliance' || path.startsWith('/webhooks/') || path.startsWith('/app/webhooks/')) {
-      if (request.method !== 'POST') return json({ error: 'Method Not Allowed' }, 405);
+      if (request.method !== 'POST') return respond({ error: 'Method Not Allowed' }, 405);
       const cl = Number(request.headers.get('content-length') || 0);
       if (Number.isFinite(cl) && cl > MAX_WEBHOOK_BYTES) {
         request.body?.cancel?.().catch?.(() => {});
-        return json({ error: 'Payload Too Large' }, 413);
+        return respond({ error: 'Payload Too Large' }, 413);
       }
       const rawBytes = await readBoundedBytes(request, MAX_WEBHOOK_BYTES);
-      if (!rawBytes) return json({ error: 'Payload Too Large' }, 413);
+      if (!rawBytes) return respond({ error: 'Payload Too Large' }, 413);
       const hmac = request.headers.get('x-shopify-hmac-sha256') || '';
       if (!(await verifyWebhookHmac(rawBytes, hmac, String(env?.SHOPIFY_API_SECRET || '').trim()))) {
-        return json({ error: 'Invalid webhook HMAC signature' }, 401);
+        return respond({ error: 'Invalid webhook HMAC signature' }, 401);
       }
-      return json({ ok: true, topic: request.headers.get('x-shopify-topic') || 'compliance', pii_stored: false }, 200);
+      return respond({ ok: true, topic: request.headers.get('x-shopify-topic') || 'compliance', pii_stored: false }, 200);
     }
-    return json({ error: 'Not found' }, 404);
+    return respond({ error: 'Not found' }, 404);
   },
 };

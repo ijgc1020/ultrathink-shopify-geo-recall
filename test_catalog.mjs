@@ -3,9 +3,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import worker from './src/index.js';
 import {
-  buildScanReport, generateStoreLlmsTxt, matchCatalogRecalls, scanShopifyStore, sanitizeStoreDomain,
+  buildScanReport, fetchActiveAppSubscriptions, generateStoreLlmsTxt, matchCatalogRecalls, scanShopifyStore, sanitizeStoreDomain,
 } from './src/recall_geo.js';
 import { sealTokenCookie } from './src/shopify_crypto.js';
+import crypto from 'node:crypto';
 
 const domain = 'catalog.example';
 const shop = 'fixture.myshopify.com';
@@ -415,4 +416,190 @@ test('French partial results and structured errors do not count as usable notice
     assert.equal(data.sources[0].available,false);
     assert.equal(data.records.length,0);
   }
+});
+
+test('/api/scan handles Admin GraphQL 401 without ReferenceError, evicts token cache and clears OAuth cookie', async (t) => {
+  const secret = 'scan-401-test-secret';
+  const apiKey = 'c0e7a4105741812ff095e69ed281f8ab';
+  const env = { SHOPIFY_API_KEY: apiKey, SHOPIFY_API_SECRET: secret };
+  const now = Math.floor(Date.now() / 1000);
+
+  // 1. OAuth cookie mode -> 503 ADMIN_CATALOG_UNAVAILABLE + CLEAR_SESSION_COOKIE (no ReferenceError)
+  const sealed = await sealTokenCookie({ shop, accessToken: 'revoked_cookie_tok', iat: now, exp: now + 600 }, secret);
+  t.mock.method(globalThis, 'fetch', async (u) => {
+    assert(String(u).includes('/graphql.json'));
+    return new Response('Unauthorized', { status: 401 });
+  });
+  const cookieRes = await worker.fetch(
+    new Request('https://app.eurocompliancestudio.com/api/scan?scope=admin', {
+      headers: { cookie: `ut_shopify_sess=${encodeURIComponent(sealed)}`, origin: 'https://admin.shopify.com' },
+    }),
+    env,
+    {},
+  );
+  assert.equal(cookieRes.status, 503);
+  assert.equal(cookieRes.headers.get('access-control-allow-origin'), 'https://admin.shopify.com');
+  const setCookie = cookieRes.headers.get('set-cookie') || '';
+  assert(setCookie.includes('ut_shopify_sess=;') && setCookie.includes('Max-Age=0'), `Expected cleared session cookie, got: ${setCookie}`);
+  const cookieBody = await cookieRes.json();
+  assert.equal(cookieBody.code, 'ADMIN_CATALOG_UNAVAILABLE');
+  assert.equal(cookieBody.catalog_status, 'unavailable');
+  assert.equal(cookieBody.screening_performed, false);
+
+  // 2. App Bridge Bearer JWT mode -> evicts tokenExchangeCache so next request re-exchanges token
+  const b64u = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url');
+  const h = b64u({ alg: 'HS256', typ: 'JWT' });
+  const p = b64u({ aud: apiKey, dest: `https://${shop}`, iss: `https://${shop}/admin`, sub: 'scan-401-user', nbf: now - 10, exp: now + 300 });
+  const jwt = `${h}.${p}.${crypto.createHmac('sha256', secret).update(`${h}.${p}`).digest('base64url')}`;
+  let exchanges = 0;
+  t.mock.method(globalThis, 'fetch', async (u) => {
+    const s = String(u);
+    if (s.endsWith('/admin/oauth/access_token')) {
+      exchanges++;
+      return Response.json({ access_token: `tok_${exchanges}` });
+    }
+    if (s.includes('/graphql.json')) return new Response('Unauthorized', { status: 401 });
+    return new Response('', { status: 404 });
+  });
+  const bearerRes1 = await worker.fetch(
+    new Request('https://app.eurocompliancestudio.com/api/scan?scope=admin', { headers: { authorization: `Bearer ${jwt}` } }),
+    env,
+    {},
+  );
+  assert.equal(bearerRes1.status, 503);
+  assert.equal((await bearerRes1.json()).code, 'ADMIN_CATALOG_UNAVAILABLE');
+  assert.equal(bearerRes1.headers.get('set-cookie'), null);
+  const bearerRes2 = await worker.fetch(
+    new Request('https://app.eurocompliancestudio.com/api/scan?scope=admin', { headers: { authorization: `Bearer ${jwt}` } }),
+    env,
+    {},
+  );
+  assert.equal(bearerRes2.status, 503);
+  assert.equal(exchanges, 2, 'Admin GraphQL 401 in /api/scan must evict cached exchanged token');
+});
+
+test('proxyStaticAsset parses byte ranges on cached assets for 206, HEAD, 416, and multi-range fallthrough', async (t) => {
+  const cacheStore = new Map();
+  const waitPromises = [];
+  const origCaches = globalThis.caches;
+  globalThis.caches = {
+    default: {
+      async match(req) { const r = cacheStore.get(req.url); return r ? r.clone() : undefined; },
+      async put(req, resp) { cacheStore.set(req.url, resp.clone()); },
+    },
+  };
+  let upstreamHits = 0;
+  try {
+    t.mock.method(globalThis, 'fetch', async (_url, opts) => {
+      upstreamHits++;
+      if (opts?.headers?.range) {
+        return new Response('multi-upstream', { status: 206, headers: { 'content-range': 'bytes 0-1/10' } });
+      }
+      return new Response('0123456789', { status: 200, headers: { etag: '"vid-1"', 'content-length': '10' } });
+    });
+    const ctx = { waitUntil: (p) => waitPromises.push(p) };
+    const req = (init) => worker.fetch(new Request('https://app.eurocompliancestudio.com/demo.mp4', init), {}, ctx);
+
+    // Populate cache
+    const warm = await req({ method: 'GET' });
+    assert.equal(warm.status, 200);
+    assert.equal(await warm.text(), '0123456789');
+    await Promise.all(waitPromises);
+    assert.equal(upstreamHits, 1);
+
+    // Explicit byte range -> 206 from cache
+    const r206 = await req({ headers: { range: 'bytes=0-3' } });
+    assert.equal(r206.status, 206);
+    assert.equal(r206.headers.get('content-range'), 'bytes 0-3/10');
+    assert.equal(r206.headers.get('content-length'), '4');
+    assert.equal(r206.headers.get('strict-transport-security'), 'max-age=31536000; includeSubDomains');
+    assert.equal(await r206.text(), '0123');
+    assert.equal(upstreamHits, 1);
+
+    // Suffix range, open-ended range, clamped range, and HEAD range
+    const suffix = await req({ headers: { range: 'bytes=-3' } });
+    assert.equal(suffix.status, 206);
+    assert.equal(suffix.headers.get('content-range'), 'bytes 7-9/10');
+    assert.equal(await suffix.text(), '789');
+
+    const openEnd = await req({ headers: { range: 'bytes=6-' } });
+    assert.equal(openEnd.status, 206);
+    assert.equal(openEnd.headers.get('content-range'), 'bytes 6-9/10');
+    assert.equal(await openEnd.text(), '6789');
+
+    const clamped = await req({ headers: { range: 'bytes=8-999' } });
+    assert.equal(clamped.status, 206);
+    assert.equal(clamped.headers.get('content-range'), 'bytes 8-9/10');
+    assert.equal(await clamped.text(), '89');
+
+    const headRange = await req({ method: 'HEAD', headers: { range: 'bytes=1-4' } });
+    assert.equal(headRange.status, 206);
+    assert.equal(headRange.headers.get('content-range'), 'bytes 1-4/10');
+    assert.equal(headRange.headers.get('content-length'), '4');
+    assert.equal(headRange.body, null);
+
+    // Invalid ranges -> 416 with BASE_SEC_HEADERS
+    for (const badRange of ['bytes=20-25', 'bytes=5-2', 'bytes=-0', 'bytes=abc', 'items=0-3', 'bytes=-']) {
+      const r416 = await req({ headers: { range: badRange } });
+      assert.equal(r416.status, 416, `Expected 416 for ${badRange}`);
+      assert.equal(r416.headers.get('content-range'), 'bytes */10');
+      assert.equal(r416.headers.get('strict-transport-security'), 'max-age=31536000; includeSubDomains');
+      assert.equal(r416.headers.get('permissions-policy'), 'camera=(), microphone=(), geolocation=()');
+    }
+    assert.equal(upstreamHits, 1);
+
+    // Multi-range falls through to upstream
+    const multi = await req({ headers: { range: 'bytes=0-1, 4-5' } });
+    assert.equal(multi.status, 206);
+    assert.equal(await multi.text(), 'multi-upstream');
+    assert.equal(upstreamHits, 2);
+  } finally {
+    globalThis.caches = origCaches;
+  }
+});
+
+test('fetchAdminGraphql retries once on 429, 503 with Retry-After, and GraphQL THROTTLED', async (t) => {
+  const origSetTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn) => origSetTimeout(fn, 0));
+  const okPayload = () => Response.json({
+    data: {
+      currentAppInstallation: {
+        activeSubscriptions: [{
+          id: 'gid://shopify/AppSubscription/1',
+          name: 'Pro Plan',
+          status: 'ACTIVE',
+          lineItems: [{ plan: { pricingDetails: { price: { amount: '14.00', currencyCode: 'USD' }, interval: 'EVERY_30_DAYS' } } }],
+        }],
+      },
+    },
+  });
+
+  // 1. 429 -> retry -> 200
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => (++calls === 1 ? new Response('Slow down', { status: 429, headers: { 'retry-after': '1' } }) : okPayload()));
+  const r429 = await fetchActiveAppSubscriptions(shop, 'tok');
+  assert.equal(calls, 2);
+  assert.equal(r429.is_pro, true);
+
+  // 2. 503 with Retry-After -> retry -> 200
+  calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => (++calls === 1 ? new Response('Busy', { status: 503, headers: { 'retry-after': '1' } }) : okPayload()));
+  const r503Ra = await fetchActiveAppSubscriptions(shop, 'tok');
+  assert.equal(calls, 2);
+  assert.equal(r503Ra.is_pro, true);
+
+  // 3. 503 without Retry-After -> no retry, immediate failure
+  calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => { calls++; return new Response('Down', { status: 503 }); });
+  await assert.rejects(() => fetchActiveAppSubscriptions(shop, 'tok'), /503/);
+  assert.equal(calls, 1);
+
+  // 4. GraphQL THROTTLED -> retry -> 200
+  calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => (++calls === 1
+    ? Response.json({ errors: [{ message: 'Throttled', extensions: { code: 'THROTTLED' } }] })
+    : okPayload()));
+  const rThrottled = await fetchActiveAppSubscriptions(shop, 'tok');
+  assert.equal(calls, 2);
+  assert.equal(rThrottled.is_pro, true);
 });

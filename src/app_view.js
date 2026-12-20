@@ -99,12 +99,25 @@ const csvPanel = `
         </div>
       </details>`;
 
-export function renderAppHtml(clientId, defaultShop, pricingUrl, appHandle, includeAppBridge = true) {
+export function renderAppHtml(clientId, defaultShop, pricingUrl, appHandle, includeAppBridge = true, noindex = false) {
   const safeAppHandle = String(appHandle || DEFAULT_APP_HANDLE).trim().replace(/[^a-z0-9-]/gi, '') || DEFAULT_APP_HANDLE;
   const safeClientId = String(clientId || '').replace(/"/g, '&quot;');
   const safeDefaultShop = String(defaultShop || '').replace(/"/g, '&quot;');
   const safePricingHref = pricingUrl.replace(/"/g, '&quot;');
   const appBridgeTag = includeAppBridge ? '\n  <script src="https://cdn.shopify.com/shopifycloud/app-bridge.js"></script>' : '';
+  const seoMeta = noindex
+    ? '\n  <meta name="robots" content="noindex, nofollow" />'
+    : [
+      '\n  <link rel="canonical" href="https://app.eurocompliancestudio.com/" />',
+      '  <meta property="og:type" content="website" />',
+      '  <meta property="og:site_name" content="Ultrathink Labs" />',
+      '  <meta property="og:title" content="GEO &amp; Recall Shield for Shopify · Ultrathink Labs" />',
+      '  <meta property="og:description" content="Check Shopify product data against a sample of French and US recall notices. Review product listings and download an llms.txt draft." />',
+      '  <meta property="og:url" content="https://app.eurocompliancestudio.com/" />',
+      '  <meta name="twitter:card" content="summary" />',
+      '  <meta name="twitter:title" content="GEO &amp; Recall Shield for Shopify · Ultrathink Labs" />',
+      '  <meta name="twitter:description" content="Check Shopify product data against a sample of French and US recall notices. Review product listings and download an llms.txt draft." />',
+    ].join('\n');
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -113,7 +126,7 @@ export function renderAppHtml(clientId, defaultShop, pricingUrl, appHandle, incl
   <meta name="shopify-api-key" content="${safeClientId}" />${appBridgeTag}
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23101615'/%3E%3Cpath d='M16 5.5 25 9.2v6.6c0 5.4-3.8 9.6-9 10.7-5.2-1.1-9-5.3-9-10.7V9.2L16 5.5z' fill='none' stroke='%236ce2b4' stroke-width='2.2'/%3E%3Cpath d='m12.3 16.2 2.5 2.5 5-5.2' fill='none' stroke='white' stroke-width='2.2'/%3E%3C/svg%3E" />
   <title>GEO &amp; Recall Shield for Shopify · Ultrathink Labs</title>
-  <meta name="description" content="Check Shopify product data against a sample of French and US recall notices. Review product listings and download an llms.txt draft." />
+  <meta name="description" content="Check Shopify product data against a sample of French and US recall notices. Review product listings and download an llms.txt draft." />${seoMeta}
   <style>${appStyle}</style>
 </head>
 <body>

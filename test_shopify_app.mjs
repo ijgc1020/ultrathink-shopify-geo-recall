@@ -66,10 +66,47 @@ const hResp = await call('/health');
 assert.equal(hResp.headers.get('cache-control'), 'no-store');
 assert.equal(hResp.headers.get('x-content-type-options'), 'nosniff');
 assert.equal(hResp.headers.get('referrer-policy'), 'strict-origin-when-cross-origin');
+assert.equal(hResp.headers.get('strict-transport-security'), 'max-age=31536000; includeSubDomains');
+assert.equal(hResp.headers.get('permissions-policy'), 'camera=(), microphone=(), geolocation=()');
+assert.equal(hResp.headers.get('access-control-allow-origin'), null, 'Untrusted/no-Origin API calls must not return wildcard ACAO');
+assert.equal(hResp.headers.get('vary'), 'Origin');
 const h = await hResp.json();
 assert.equal(h.status, 'ok');
+assert.equal(h.version, '1.8.4');
 assert.equal(h.domain, 'app.eurocompliancestudio.com');
 assert.equal('createProSubscription' in recallGeo, false, 'Dead createProSubscription must be removed');
+
+// CORS allowlist enforcement on /api/* and /health
+for (const allowedOrigin of ['https://app.eurocompliancestudio.com', 'https://admin.shopify.com', 'https://eurocompliancestudio.com']) {
+  const cResp = await call('/health', { headers: { origin: allowedOrigin } });
+  assert.equal(cResp.headers.get('access-control-allow-origin'), allowedOrigin);
+  assert.equal(cResp.headers.get('vary'), 'Origin');
+}
+for (const badOrigin of ['https://evil.example', 'https://app.eurocompliancestudio.com.evil.example', 'http://admin.shopify.com']) {
+  const bResp = await call('/health', { headers: { origin: badOrigin } });
+  assert.equal(bResp.headers.get('access-control-allow-origin'), null, `Must omit ACAO for ${badOrigin}`);
+  assert.equal(bResp.headers.get('vary'), 'Origin');
+}
+
+// /robots.txt and /sitemap.xml crawl hygiene
+const robotsRes = await call('/robots.txt');
+assert.equal(robotsRes.status, 200);
+assert.equal(robotsRes.headers.get('content-type'), 'text/plain; charset=utf-8');
+assert.equal(robotsRes.headers.get('strict-transport-security'), 'max-age=31536000; includeSubDomains');
+const robotsBody = await robotsRes.text();
+assert.equal(
+  robotsBody,
+  'User-agent: *\nAllow: /\nDisallow: /app\nDisallow: /api/\nDisallow: /auth/\nDisallow: /webhooks/\nDisallow: /proof-billing.png\nSitemap: https://app.eurocompliancestudio.com/sitemap.xml\n',
+);
+assert.equal((await call('/robots.txt', { method: 'HEAD' })).status, 200);
+
+const sitemapRes = await call('/sitemap.xml');
+assert.equal(sitemapRes.status, 200);
+assert.equal(sitemapRes.headers.get('content-type'), 'application/xml; charset=utf-8');
+assert.equal(sitemapRes.headers.get('strict-transport-security'), 'max-age=31536000; includeSubDomains');
+const sitemapBody = await sitemapRes.text();
+assert(sitemapBody.includes('<loc>https://app.eurocompliancestudio.com/</loc>'));
+assert.equal((await call('/sitemap.xml', { method: 'HEAD' })).status, 200);
 
 // Top-level Shopify install with hmac + shop (not embedded, no session) immediately redirects to OAuth!
 const autoAuth = await call('/app?shop=acme.myshopify.com&hmac=abcd1234&timestamp=1700000000');
@@ -78,16 +115,35 @@ assert((autoAuth.headers.get('location') || '').startsWith('https://acme.myshopi
 assert.equal(autoAuth.headers.get('cache-control'), 'no-store');
 
 const appResp = await call('/app?shop=acme.myshopify.com&embedded=1');
-assert.equal(appResp.headers.get('content-security-policy'), 'frame-ancestors https://acme.myshopify.com https://admin.shopify.com;');
+assert.equal(
+  appResp.headers.get('content-security-policy'),
+  "frame-ancestors https://acme.myshopify.com https://admin.shopify.com; base-uri 'self'; object-src 'none'; form-action 'self' https://admin.shopify.com; upgrade-insecure-requests;",
+);
 assert.equal(appResp.headers.get('x-frame-options'), null, 'Embedded HTML must NEVER send X-Frame-Options');
 assert.equal(appResp.headers.get('x-content-type-options'), 'nosniff');
 assert.equal(appResp.headers.get('referrer-policy'), 'strict-origin-when-cross-origin');
+assert.equal(appResp.headers.get('strict-transport-security'), 'max-age=31536000; includeSubDomains');
+assert.equal(appResp.headers.get('permissions-policy'), 'camera=(), microphone=(), geolocation=()');
+assert.equal(appResp.headers.get('x-robots-tag'), 'noindex, nofollow');
 const html = await appResp.text();
+assert(html.includes('<meta name="robots" content="noindex, nofollow" />'));
+assert(!html.includes('rel="canonical"'));
 assert(html.includes(`name="shopify-api-key" content="${API_KEY}"`));
 assert(html.includes('cdn.shopify.com/shopifycloud/app-bridge.js'));
-const publicRootHtml = await (await call('/')).text();
+const publicRootResp = await call('/');
+assert.equal(publicRootResp.headers.get('x-robots-tag'), null);
+const publicRootHtml = await publicRootResp.text();
+assert(publicRootHtml.includes('<link rel="canonical" href="https://app.eurocompliancestudio.com/" />'));
+assert(publicRootHtml.includes('property="og:title"') && publicRootHtml.includes('name="twitter:card"'));
+assert(!publicRootHtml.includes('name="robots" content="noindex'));
 assert(publicRootHtml.includes(`name="shopify-api-key" content="${API_KEY}"`));
 assert(!publicRootHtml.includes('cdn.shopify.com/shopifycloud/app-bridge.js'), 'Public standalone root without Shopify context must omit App Bridge Next');
+for (const noindexPath of ['/app', '/app/settings', '/?shop=acme.myshopify.com', '/?host=abc', '/?embedded=1']) {
+  const nr = await call(noindexPath);
+  assert.equal(nr.headers.get('x-robots-tag'), 'noindex, nofollow', `Expected noindex header on ${noindexPath}`);
+  const nh = await nr.text();
+  assert(nh.includes('<meta name="robots" content="noindex, nofollow" />'), `Expected noindex meta on ${noindexPath}`);
+}
 assert((await (await call('/app')).text()).includes('cdn.shopify.com/shopifycloud/app-bridge.js'), 'Application URL /app must keep App Bridge script');
 assert(html.includes("await fetch('/api/session-check')"));
 assert(html.includes('https://eurocompliancestudio.com/privacy'));
@@ -278,7 +334,10 @@ assert.equal((await call('/auth?shop=evil.com')).status, 400);
 assert.equal((await call('/auth?shop=acme.myshopify.com%0d%0a')).status, 400);
 assert.equal((await call('/auth?shop=acme.myshopify.com%0d%0aLocation:https://evil.com')).status, 400);
 const crlfAppResp = await call('/app?shop=acme.myshopify.com%0d%0aX-Injected:1&embedded=1');
-assert.equal(crlfAppResp.headers.get('content-security-policy'), 'frame-ancestors https://admin.shopify.com;');
+assert.equal(
+  crlfAppResp.headers.get('content-security-policy'),
+  "frame-ancestors https://admin.shopify.com; base-uri 'self'; object-src 'none'; form-action 'self' https://admin.shopify.com; upgrade-insecure-requests;",
+);
 assert.equal(crlfAppResp.headers.get('x-frame-options'), null);
 
 const authStart = await call('/auth?shop=ACME.myshopify.com');
@@ -567,15 +626,20 @@ for (const badHost of ['169.254.169.254', 'foo.localhost', 'router.lan', '1.0.0.
 const proofHead = await call('/proof-billing.png', { method: 'HEAD' });
 assert.equal(proofHead.status, 200);
 assert.equal(proofHead.headers.get('content-type'), 'image/png');
+assert.equal(proofHead.headers.get('x-robots-tag'), 'noindex');
+assert.equal(proofHead.headers.get('strict-transport-security'), 'max-age=31536000; includeSubDomains');
+assert.equal(proofHead.headers.get('permissions-policy'), 'camera=(), microphone=(), geolocation=()');
 assert((proofHead.headers.get('cache-control') || '').includes('stale-while-revalidate=86400'));
 const proofGet = await call('/proof-billing.png', { method: 'GET' });
 assert.equal(proofGet.status, 200);
 assert.equal(proofGet.headers.get('content-type'), 'image/png');
+assert.equal(proofGet.headers.get('x-robots-tag'), 'noindex');
 const pngMagic = new Uint8Array(await proofGet.arrayBuffer()).slice(0, 4);
 assert.deepEqual([...pngMagic], [0x89, 0x50, 0x4e, 0x47], 'Expected real PNG bytes from /proof-billing.png');
 const demoHead = await call('/demo.mp4', { method: 'HEAD' });
 assert.equal(demoHead.status, 200);
 assert.equal(demoHead.headers.get('content-type'), 'video/mp4');
+assert.equal(demoHead.headers.get('strict-transport-security'), 'max-age=31536000; includeSubDomains');
 
 // Deterministic edge-cache + ETag 304 test for /proof-billing.png using mocked caches.default
 {
@@ -648,4 +712,4 @@ await withMockFetch(
   },
 );
 
-console.log(`PASS Shopify GEO & Recall Shield v1.8.3: CSP+AppBridge=PASS, ManagedPricing=PASS, JWT+AESGCM+CSRF=PASS, GDPR=200/401/405/413, GTINMatch=PASS, BillingAuth+SubMocks=PASS, StaticCache=200/304, SitemapCap=25, LiveScan=${scan.products_scanned} products, Recalls=${scan.global_recalls_checked}`);
+console.log(`PASS Shopify GEO & Recall Shield v1.8.4: CSP+HSTS+CORS+SEO=PASS, AppBridge=PASS, ManagedPricing=PASS, JWT+AESGCM+CSRF=PASS, GDPR=200/401/405/413, GTINMatch=PASS, BillingAuth+SubMocks=PASS, StaticCache=200/304, SitemapCap=25, LiveScan=${scan.products_scanned} products, Recalls=${scan.global_recalls_checked}`);
