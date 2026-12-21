@@ -104,6 +104,31 @@ export function renderAppHtml(clientId, defaultShop, pricingUrl, appHandle, incl
   const safeClientId = String(clientId || '').replace(/"/g, '&quot;');
   const safeDefaultShop = String(defaultShop || '').replace(/"/g, '&quot;');
   const safePricingHref = pricingUrl.replace(/"/g, '&quot;');
+  const listingUrl = `https://apps.shopify.com/${safeAppHandle}`;
+  const safeListingHref = listingUrl.replace(/"/g, '&quot;');
+  const isPublicStandalone = !includeAppBridge;
+  const heroInstallCta = isPublicStandalone
+    ? `\n        <div class="row hero-actions" id="heroInstallCta"><a id="installHeroBtn" class="btn primary" href="${safeListingHref}" target="_blank" rel="noopener noreferrer">${uiIcon('shield')}Install Free on Shopify App Store ${uiIcon('external','ico-xs')}</a><a class="btn" href="#scanForm">${uiIcon('scan')}Free public catalog scan</a></div>`
+    : '';
+  const planActionHref = isPublicStandalone ? safeListingHref : safePricingHref;
+  const planLinkAttrs = isPublicStandalone ? 'target="_blank" rel="noopener noreferrer"' : 'target="_top"';
+  const planSummaryText = isPublicStandalone
+    ? 'Install free from the Shopify App Store. Plans and trials are managed in Shopify Admin after install.'
+    : 'Shopify handles plan changes and billing.';
+  const managePlansLabel = isPublicStandalone ? 'Install on Shopify App Store' : 'Manage plan in Shopify';
+  const chooseFreeLabel = isPublicStandalone ? 'Install Free Starter' : 'Switch / Downgrade to Free';
+  const chooseProLabel = isPublicStandalone ? 'Install &amp; Start 7-day Pro Trial · $14/mo' : 'Upgrade to Pro · $14/mo';
+  const directInstallRow = isPublicStandalone
+    ? `\n      <div class="row billing-direct" id="directInstallRow"><span>Have a <code>.myshopify.com</code> domain?</span><button type="button" class="link" id="directInstallBtn" onclick="openInstallDialog()">Install directly via Shopify OAuth ${uiIcon('arrow','ico-xs')}</button></div>`
+    : '';
+  const dialogTitle = isPublicStandalone ? 'Install on your Shopify store' : 'Choose your Shopify store';
+  const dialogHelp = isPublicStandalone
+    ? 'Enter your <code>.myshopify.com</code> domain to start Shopify OAuth installation, or install directly from the Shopify App Store.'
+    : 'Enter the original Shopify domain for the store where you installed this app. You’ll review plans in Shopify Admin.';
+  const dialogSubmitLabel = isPublicStandalone ? 'Install via Shopify' : 'Open plans';
+  const dialogAlt = isPublicStandalone
+    ? `\n  <div class="dialog-alt"><a class="link" href="${safeListingHref}" target="_blank" rel="noopener noreferrer">Or install from the Shopify App Store ${uiIcon('external','ico-xs')}</a></div>`
+    : '';
   const appBridgeTag = includeAppBridge ? '\n  <script src="https://cdn.shopify.com/shopifycloud/app-bridge.js"></script>' : '';
   const seoMeta = noindex
     ? '\n  <meta name="robots" content="noindex, nofollow" />'
@@ -140,7 +165,7 @@ ${SVG_SPRITE}
     <div class="hero">
       <div class="hero-copy">
         <h1>GEO &amp; Recall Shield</h1>
-        <p>Screen Shopify products for possible recalls, check what shopping assistants can read and build an <code>llms.txt</code> catalog.</p>
+        <p>Screen Shopify products for possible recalls, check what shopping assistants can read and build an <code>llms.txt</code> catalog.</p>${heroInstallCta}
       </div>
       ${LABEL_ART}
     </div>
@@ -167,9 +192,9 @@ ${SVG_SPRITE}
       <div class="bar">
         <div>
           <h2 id="billingHeading">Plans for your store</h2>
-          <p class="plan-summary" id="planPill">Shopify handles plan changes and billing.</p>
+          <p class="plan-summary" id="planPill">${planSummaryText}</p>
         </div>
-        <a id="managePlansLink" class="btn btn-sm" href="${safePricingHref}" target="_top" onclick="openManagedPricing(event)">Manage plan in Shopify ${uiIcon('external','ico-xs')}</a>
+        <a id="managePlansLink" class="btn btn-sm" href="${planActionHref}" ${planLinkAttrs} onclick="openManagedPricing(event)">${managePlansLabel} ${uiIcon('external','ico-xs')}</a>
       </div>
       <div class="plans">
         <div class="plan" id="cardFree">
@@ -180,7 +205,7 @@ ${SVG_SPRITE}
             <li>${uiIcon('check','ico-xs')}Review possible recall matches and data gaps</li>
             <li>${uiIcon('check','ico-xs')}Download your report and llms.txt draft</li>
           </ul>
-          <a id="btnChooseFree" class="btn btn-sm" href="${safePricingHref}" target="_top" onclick="openManagedPricing(event)">Switch / Downgrade to Free ${uiIcon('external','ico-xs')}</a>
+          <a id="btnChooseFree" class="btn btn-sm" href="${planActionHref}" ${planLinkAttrs} onclick="openManagedPricing(event)">${chooseFreeLabel} ${uiIcon('external','ico-xs')}</a>
         </div>
         <div class="plan" id="cardPro">
           <div class="bar"><h3>Pro Plan</h3><span class="badge" id="proBadge">7-day free trial</span></div>
@@ -190,9 +215,9 @@ ${SVG_SPRITE}
             <li>${uiIcon('check','ico-xs')}Review barcodes for up to 10 variants per product</li>
             <li>${uiIcon('check','ico-xs')}Export each batch with its own evidence and draft</li>
           </ul>
-          <a id="btnChoosePro" class="btn btn-sm" href="${safePricingHref}" target="_top" onclick="openManagedPricing(event)">Upgrade to Pro · $14/mo ${uiIcon('external','ico-xs')}</a>
+          <a id="btnChoosePro" class="btn btn-sm" href="${planActionHref}" ${planLinkAttrs} onclick="openManagedPricing(event)">${chooseProLabel} ${uiIcon('external','ico-xs')}</a>
         </div>
-      </div>
+      </div>${directInstallRow}
     </section>
   </main>
   <footer class="bar foot">
@@ -206,20 +231,22 @@ ${SVG_SPRITE}
   </footer>
 </div>
 <dialog id="planDialog" aria-labelledby="planTitle" aria-describedby="planHelp">
-  <h2 id="planTitle">Choose your Shopify store</h2>
-  <p id="planHelp">Enter the original Shopify domain for the store where you installed this app. You’ll review plans in Shopify Admin.</p>
+  <h2 id="planTitle">${dialogTitle}</h2>
+  <p id="planHelp">${dialogHelp}</p>
   <form onsubmit="continueToPlans(event)">
     <label for="planShop">Shopify domain</label>
     <input id="planShop" type="text" inputmode="url" autocapitalize="none" autocomplete="off" spellcheck="false" placeholder="your-store.myshopify.com" required autofocus />
     <div class="bar">
       <button class="btn" type="button" onclick="document.getElementById('planDialog').close()">Cancel</button>
-      <button class="btn primary" type="submit">Open plans ${uiIcon('external','ico-xs')}</button>
+      <button class="btn primary" type="submit">${dialogSubmitLabel} ${uiIcon('external','ico-xs')}</button>
     </div>
-  </form>
+  </form>${dialogAlt}
 </dialog>
 <div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true"></div>
 <script>
 const APP_HANDLE = ${safeInlineJson(safeAppHandle)};
+const IS_EMBEDDED_APP = ${includeAppBridge ? 'true' : 'false'};
+const SHOPIFY_APP_URL = ${safeInlineJson(listingUrl)};
 let managedPricingUrl = ${safeInlineJson(pricingUrl)};
 const demo = ${DEMO_JSON};
 ${includeAppBridge ? '' : CSV_SCRIPT + '\n'}${APP_CLIENT}

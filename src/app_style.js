@@ -39,6 +39,7 @@ small,.small {font-size:13px;color:var(--muted)}
 .session {font-size:13px;color:var(--muted)}
 .hero {display:grid;grid-template-columns:1fr 29%;align-items:center;gap:32px;padding:24px 0}
 .hero p {color:var(--muted);font-size:clamp(16px,1.85vw,18px);max-width:54ch;line-height:1.55;margin-top:16px}
+.hero-actions {margin-top:20px;gap:12px}
 .hero .art {display:block;max-width:100%;height:auto;justify-self:center;overflow:visible}
 .beam {transform:translateY(var(--scan-y,0px));transition:transform .24s var(--ease)}
 .plate {transform:translateY(var(--lift,0px));transition:transform .2s var(--ease)}
@@ -103,6 +104,10 @@ dialog .btn {min-width:0;flex:auto}
 .note.caution {border-color:var(--warn)}
 .note.problem {border-color:var(--err)}
 .note p,.alert p {margin-top:4px;color:var(--muted)}
+.install-card {display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-top:20px;padding:18px 20px;background:var(--well);border:1px solid var(--line);border-left:3px solid var(--accent);border-radius:10px}
+.install-card strong {display:flex;align-items:center;gap:8px;font-size:15px}
+.install-card strong svg {color:var(--accent)}
+.install-card p {margin-top:4px;font-size:14px;color:var(--muted);max-width:56ch}
 .alert {margin-top:8px}
 .alert strong {font-size:16px}
 .alert a {display:inline-flex;align-items:center;gap:4px;min-height:32px;margin-top:4px}
@@ -146,6 +151,8 @@ pre {border-radius:8px;background:var(--well);padding:16px;max-height:240px;over
 .plan li {display:flex;gap:8px;align-items:flex-start;margin-bottom:8px}
 .plan li svg {color:var(--accent);margin-top:4px}
 .plan .btn {align-self:flex-start}
+.billing-direct {margin-top:16px;font-size:14px;color:var(--muted)}
+.dialog-alt {margin-top:14px;padding-top:12px;border-top:1px solid var(--line)}
 .foot {padding-top:20px;border-top:1px solid var(--line);color:var(--muted)}
 .toast {position:fixed;z-index:60;left:50%;bottom:max(24px,env(safe-area-inset-bottom));display:flex;align-items:center;gap:8px;padding:12px 16px;max-width:min(440px,calc(100% - 32px));width:max-content;border-radius:8px;border:1px solid var(--rim);background:var(--paper);box-shadow:0 8px 36px #0006;opacity:0;transform:translate(-50%,8px);pointer-events:none;transition:opacity .18s var(--ease),transform .18s var(--ease);font-size:14px}
 .toast.show {opacity:1;transform:translate(-50%,0)}
@@ -175,6 +182,8 @@ pre {border-radius:8px;background:var(--well);padding:16px;max-height:240px;over
  .hero h1 {font-size:clamp(28px,8vw,40px);line-height:1.08}
  .hero p {grid-column:1 / -1;grid-row:2;font-size:15px;margin-top:0}
  .hero .art {width:clamp(80px,23vw,112px);grid-area:1/2}
+ .hero-actions {grid-column:1 / -1;grid-row:3;margin-top:8px}
+ .hero-actions .btn {flex:1 1 220px}
  .panel {padding:16px;border-radius:12px}
  .scan-controls,.plans {grid-template-columns:1fr}
  .scan-controls .btn {width:100%}
@@ -189,6 +198,9 @@ pre {border-radius:8px;background:var(--well);padding:16px;max-height:240px;over
  h2 {font-size:21px}
  .bar {gap:12px}
  .note,.alert {padding:12px}
+ .install-card {padding:14px}
+ .install-card .row {width:100%}
+ .install-card .btn {flex:1 1 200px}
  .number,th,td {font-size:13px}
  th,td {padding:8px 4px}
  .coverage-table {max-height:none}

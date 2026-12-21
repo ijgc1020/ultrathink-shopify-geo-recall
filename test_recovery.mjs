@@ -110,18 +110,38 @@ test('empty upstream snapshots do not declare negative results',async t=>{
   assert.equal((await r.json()).code,'RECALL_SOURCES_UNAVAILABLE');
 });
 
-async function browser(request){
-  const html=await (await call('/')).text();
-  const script=html.split('<script>')[1].split('</script>')[0];
+async function browser(request, path = '/'){
+  const html=await (await call(path)).text();
+  const scripts=[...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)].filter((m)=>!/\bsrc\s*=/i.test(m[1])).map((m)=>m[2]);
+  const script=scripts[0];
   const elements=new Map();
+  let openedUrl='', assignedUrl='', dialogOpened=false, dialogClosed=false;
   function el(id) {
-    if(!elements.has(id))elements.set(id,{value:'fixture.example',innerHTML:'',setAttribute(){},removeAttribute(){},
+    if(!elements.has(id))elements.set(id,{value:'fixture.example',innerHTML:'',attrs:{},
+      setAttribute(k,v){this.attrs[k]=v;this[k]=v;},removeAttribute(k){delete this.attrs[k];},
+      setCustomValidity(m){this.validationMessage=m;},reportValidity(){return !this.validationMessage;},
+      addEventListener(){},showModal(){dialogOpened=true;},close(){dialogClosed=true;},
       classList:{add(){},remove(){}},focus(){}});
     return elements.get(id);
   }
-  const init=new Function('document','window','fetch','setTimeout','clearTimeout',script+
-    '\nreturn {parseMerchantProducts,csvMatcher,csvReview,checkLocalCsv,clearLocalReport,runScan,showReport,renderCoverage,saveReport};');
-  return {...init({getElementById:el},{addEventListener(){}},request,()=>1,()=>{}),el};
+  const win={
+    addEventListener(){},
+    open(u){openedUrl=u;return {};},
+    location:{assign(u){assignedUrl=u;},href:''},
+  };
+  const exportsList = path === '/'
+    ? 'parseMerchantProducts,csvMatcher,csvReview,checkLocalCsv,clearLocalReport,runScan,showReport,renderCoverage,saveReport,openManagedPricing,continueToPlans,openInstallDialog,applySessionShop'
+    : 'runScan,showReport,renderCoverage,saveReport,openManagedPricing,continueToPlans,applySessionShop';
+  const init=new Function('document','window','fetch','setTimeout','clearTimeout',script+`\nreturn {${exportsList}};`);
+  return {
+    ...init({getElementById:el},win,request,()=>1,()=>{}),
+    el,
+    html,
+    getOpenedUrl:()=>openedUrl,
+    getAssignedUrl:()=>assignedUrl || win.location.href,
+    wasDialogOpened:()=>dialogOpened,
+    wasDialogClosed:()=>dialogClosed,
+  };
 }
 
 test('local file controls stay out of App Bridge pages',async()=>{
@@ -316,4 +336,86 @@ test('sitemap decodes XML entities safely (amp last) and follows post-redirect s
   assert.equal(d.catalog_source, 'sitemap_products_xml');
   assert.equal(d.products_scanned, 1);
   assert.equal(d.product_checks[0].title, `Kids' "Blue & Green" <Cup> 'XL' &quot;`);
+});
+
+test('public landing page exposes Shopify App Store install CTAs and safe un-installed plan routing', async () => {
+  const pub = await browser(undefined, '/');
+  assert.match(pub.html, /id="installHeroBtn"[^>]*href="https:\/\/apps\.shopify\.com\/ultrathink-geo-recall-shield"[^>]*target="_blank"[^>]*rel="noopener noreferrer"[^>]*>[\s\S]*Install Free on Shopify App Store/);
+  assert.match(pub.html, /href="#scanForm"[^>]*>[\s\S]*Free public catalog scan/);
+  assert.match(pub.html, /id="managePlansLink"[^>]*href="https:\/\/apps\.shopify\.com\/ultrathink-geo-recall-shield"/);
+  assert.match(pub.html, /id="btnChooseFree"[^>]*href="https:\/\/apps\.shopify\.com\/ultrathink-geo-recall-shield"/);
+  assert.match(pub.html, /id="btnChoosePro"[^>]*href="https:\/\/apps\.shopify\.com\/ultrathink-geo-recall-shield"/);
+  assert.match(pub.html, /id="directInstallBtn"/);
+  assert.doesNotMatch(pub.html, /id="(?:managePlansLink|btnChooseFree|btnChoosePro)"[^>]*href="https:\/\/admin\.shopify\.com\//);
+  assert(!/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}]/u.test(pub.html), 'Public landing HTML must stay emoji-free');
+
+  // Public successful scan on a custom domain shows App Store install card without bogus /auth?shop link
+  pub.showReport({
+    store_domain: 'colourpop.com', catalog_source: 'products_json', products_scanned: 5,
+    products_with_barcodes: 4, global_recalls_checked: 20, ai_shopping_geo_score: 72,
+    recall_alerts: [], recall_sources: snapshot.sources, generated_llms_txt: '# colourpop.com\n',
+  }, 0);
+  const customOut = pub.el('out').innerHTML;
+  assert.match(customOut, /id="scanInstallCta"/);
+  assert.match(customOut, /Install free on your Shopify store to auto-audit all SKUs/);
+  assert.match(customOut, /href="https:\/\/apps\.shopify\.com\/ultrathink-geo-recall-shield"/);
+  assert.doesNotMatch(customOut, /href="\/auth\?shop=/);
+
+  // Public successful scan on a .myshopify.com store also offers a validated direct OAuth install link
+  pub.el('shop').value = 'north-trail.myshopify.com';
+  pub.showReport({
+    store_domain: 'north-trail.myshopify.com', catalog_source: 'products_json', products_scanned: 3,
+    products_with_barcodes: 3, global_recalls_checked: 20, ai_shopping_geo_score: 80,
+    recall_alerts: [], recall_sources: snapshot.sources, generated_llms_txt: '# north-trail.myshopify.com\n',
+  }, 0);
+  const myshopifyOut = pub.el('out').innerHTML;
+  assert.match(myshopifyOut, /id="scanInstallCta"/);
+  assert.match(myshopifyOut, /href="\/auth\?shop=north-trail\.myshopify\.com"/);
+
+  // Clicking Pro/Free/Manage on public landing page NEVER opens #planDialog or a dead-end admin.shopify.com billing URL
+  let prevented = false;
+  const planTarget = pub.openManagedPricing({ preventDefault() { prevented = true; } });
+  assert.equal(planTarget, 'https://apps.shopify.com/ultrathink-geo-recall-shield');
+  assert.equal(prevented, false, 'Public listing clicks should let the native target=_blank link open without blocking');
+  assert.equal(pub.wasDialogOpened(), false);
+  assert.doesNotMatch(pub.el('billingMsg').innerHTML, /admin\.shopify\.com/);
+
+  // Submitting the direct-install dialog on public landing page routes to /auth?shop=<shop>, never admin billing
+  pub.el('planShop').value = 'acme-shop.myshopify.com';
+  let submitPrevented = false;
+  const oauthTarget = pub.continueToPlans({ preventDefault() { submitPrevented = true; } });
+  assert.equal(submitPrevented, true);
+  assert.equal(pub.wasDialogClosed(), true);
+  assert.equal(oauthTarget, '/auth?shop=acme-shop.myshopify.com');
+  assert.equal(pub.getAssignedUrl(), '/auth?shop=acme-shop.myshopify.com');
+  assert.doesNotMatch(pub.el('billingMsg').innerHTML, /admin\.shopify\.com\/store\/acme-shop\/charges/);
+
+  // Once an authenticated Admin session is applied, public install prompts hide cleanly
+  pub.applySessionShop('acme-shop.myshopify.com');
+  assert.equal(pub.el('heroInstallCta').hidden, true);
+  assert.equal(pub.el('directInstallRow').hidden, true);
+  assert.equal(pub.el('btnChoosePro').attrs.href, 'https://admin.shopify.com/store/acme-shop/charges/ultrathink-geo-recall-shield/pricing_plans');
+});
+
+test('embedded Shopify Admin view omits public install CTAs and preserves Managed Pricing flow', async () => {
+  const emb = await browser(undefined, '/app?shop=acme.myshopify.com&embedded=1');
+  assert.doesNotMatch(emb.html, /id="heroInstallCta"|id="installHeroBtn"|id="directInstallBtn"|id="directInstallRow"/);
+  assert.match(emb.html, /id="managePlansLink"[^>]*href="https:\/\/admin\.shopify\.com\/store\/acme\/charges\/ultrathink-geo-recall-shield\/pricing_plans"/);
+  assert.match(emb.html, /Switch \/ Downgrade to Free/);
+
+  // Embedded scan reports must NEVER show the public install prompt card
+  emb.showReport({
+    store_domain: 'acme.myshopify.com', catalog_source: 'products_json', products_scanned: 4,
+    products_with_barcodes: 4, global_recalls_checked: 20, ai_shopping_geo_score: 90,
+    recall_alerts: [], recall_sources: snapshot.sources, generated_llms_txt: '# acme.myshopify.com\n',
+  }, 0);
+  assert.doesNotMatch(emb.el('out').innerHTML, /id="scanInstallCta"|Install Free on Shopify App Store/);
+
+  // Clicking Manage Plan / Upgrade in embedded Admin routes directly to Shopify Managed Pricing
+  emb.el('shop').value = 'acme.myshopify.com';
+  let prevented = false;
+  const target = emb.openManagedPricing({ preventDefault() { prevented = true; } });
+  assert.equal(prevented, true);
+  assert.equal(target, 'https://admin.shopify.com/store/acme/charges/ultrathink-geo-recall-shield/pricing_plans');
+  assert.equal(emb.getOpenedUrl(), 'https://admin.shopify.com/store/acme/charges/ultrathink-geo-recall-shield/pricing_plans');
 });

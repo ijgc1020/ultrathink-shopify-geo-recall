@@ -29,12 +29,22 @@ function syncPricingLinks(url){
   managedPricingUrl = url;
   for(const id of ['upgradeTopBtn','managePlansLink','btnChooseFree','btnChoosePro']){
     const el = $(id);
-    if(el) el.setAttribute('href', url);
+    if(el){
+      el.setAttribute('href', url);
+      el.setAttribute('target', '_top');
+      el.removeAttribute('rel');
+    }
   }
 }
 function pricingDomain(value){
   const raw = String(value || '').trim().toLowerCase().replace(/^https?:\/\//,'').split(/[/?#]/)[0];
   return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.myshopify\.com$/.test(raw) ? raw : '';
+}
+function openInstallDialog(){
+  const shop = pricingDomain($('shop').value);
+  if(shop) $('planShop').value = shop;
+  $('planShop').setCustomValidity('');
+  $('planDialog').showModal();
 }
 function continueToPlans(event){
   event.preventDefault();
@@ -47,23 +57,44 @@ function continueToPlans(event){
     return;
   }
   $('planDialog').close();
-  openManagedPricing(event, shop);
+  return openManagedPricing(event, shop);
 }
 function openManagedPricing(ev, selected){
+  const isEmbeddedSession = IS_EMBEDDED_APP || Boolean(authenticatedShop);
+  if(!isEmbeddedSession){
+    const directShop = pricingDomain(selected);
+    if(directShop){
+      if(ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+      const target = '/auth?shop=' + encodeURIComponent(directShop);
+      const msg = $('billingMsg');
+      if(msg) msg.innerHTML = ico('external', 'ico-xs') + '<span>Starting Shopify install for ' + esc(directShop) + '… <a class="notice-link" href="' + esc(target) + '">Continue to Shopify OAuth &rarr;</a></span>';
+      showToast('Starting Shopify install…', 'info');
+      try{ window.location.assign(target); }catch{ try{ window.location.href = target; }catch{} }
+      return target;
+    }
+    const msg = $('billingMsg');
+    if(msg) msg.innerHTML = ico('external', 'ico-xs') + '<span>Opening Shopify App Store listing… <a class="notice-link" href="' + esc(SHOPIFY_APP_URL) + '" target="_blank" rel="noopener noreferrer">Install Free on Shopify App Store &rarr;</a></span>';
+    showToast('Opening Shopify App Store…', 'info');
+    if(!ev || typeof ev.preventDefault !== 'function'){
+      try{ window.open(SHOPIFY_APP_URL, '_blank', 'noopener,noreferrer'); }catch{}
+    }
+    return SHOPIFY_APP_URL;
+  }
   if(ev && typeof ev.preventDefault === 'function') ev.preventDefault();
   const shop = authenticatedShop || selected || pricingDomain($('shop').value);
   if(!shop){
     $('planShop').setCustomValidity('');
     $('planDialog').showModal();
-    return;
+    return '';
   }
   const target = derivePricingUrl(shop);
   syncPricingLinks(target);
   const msg = $('billingMsg');
   if(msg) msg.innerHTML = ico('external', 'ico-xs') + '<span>Opening Shopify Managed Pricing plan picker… <a class="notice-link" href="' + esc(target) + '" target="_top">Continue to Shopify Plans &rarr;</a></span>';
   showToast('Opening Shopify Managed Pricing…', 'info');
-  try{ if(window.open(target, '_top')) return; }catch{}
+  try{ if(window.open(target, '_top')) return target; }catch{}
   try{ (window.top || window).location.href = target; }catch{ window.open(target, '_blank', 'noopener'); }
+  return target;
 }
 async function authHeaders(){
   try{
@@ -87,6 +118,11 @@ function applySessionShop(shop){
   $('shop').readOnly = true;
   syncPricingLinks(derivePricingUrl(shop));
   if($('intro')) $('intro').hidden = true;
+  const heroCta = document.getElementById('heroInstallCta');
+  if(heroCta) heroCta.hidden = true;
+  const directRow = document.getElementById('directInstallRow');
+  if(directRow) directRow.hidden = true;
+  if($('managePlansLink')) $('managePlansLink').innerHTML = 'Manage plan in Shopify ' + ico('external','ico-xs');
   if($('authStatus')) $('authStatus').innerHTML = ico('checkCircle', 'ico-xs') + 'Shopify Admin';
   if($('shopHint')) $('shopHint').textContent = 'Linked to Shopify Admin. Each scan checks up to 50 products and 10 variants per product.';
 }
@@ -263,8 +299,21 @@ function publicRecovery(){
     '<button type="button" class="btn btn-sm" onclick="openLocalCsv()">Check a local CSV</button>' :
     '<a class="btn btn-sm" href="/#csvReview" target="_blank" rel="noopener noreferrer">Open local CSV review</a>';
   return '<div class="row recovery">' + local
-    + '<a class="btn btn-sm" href="https://apps.shopify.com/ultrathink-geo-recall-shield" target="_blank" rel="noopener noreferrer">Open app in Shopify ' + ico('external','ico-xs') + '</a>'
+    + '<a class="btn primary btn-sm" href="' + SHOPIFY_APP_URL + '" target="_blank" rel="noopener noreferrer">Install Free on Shopify App Store ' + ico('external','ico-xs') + '</a>'
     + '<button class="link" type="button" onclick="showSample()">See sample report</button></div>';
+}
+function renderInstallPrompt(d){
+  if(IS_EMBEDDED_APP || authenticatedShop || d.authenticated_admin || d.catalog_source === 'shopify_admin_graphql') return '';
+  const myshopify = pricingDomain(d.store_domain || $('shop')?.value || '');
+  const direct = myshopify
+    ? '<a class="btn btn-sm" href="/auth?shop=' + encodeURIComponent(myshopify) + '">Install on ' + esc(myshopify) + ' ' + ico('arrow','ico-xs') + '</a>'
+    : '';
+  return '<div class="install-card" id="scanInstallCta"><div>'
+    + '<strong>' + ico('shield','ico-xs') + 'Install free on your Shopify store</strong>'
+    + '<p>Install free on your Shopify store to auto-audit all SKUs &amp; download your <code>/llms.txt</code>.</p></div>'
+    + '<div class="row">'
+    + '<a class="btn primary btn-sm" href="' + SHOPIFY_APP_URL + '" target="_blank" rel="noopener noreferrer">Install Free on Shopify App Store ' + ico('external','ico-xs') + '</a>'
+    + direct + '</div></div>';
 }
 function renderReport(d){
   const total = Number(d.products_scanned) || 0;
@@ -293,7 +342,7 @@ function renderReport(d){
     + metric('Notices',checked,'<span class="number">Sampled</span>')
     + metric('Possible matches',checked ? alerts.length : '—','<span class="number">' + (alerts.length ? 'Review below' : checked ? 'In this sample' : 'Unavailable') + '</span>',alerts.length ? 'warn' : '')
     + '</div>' + renderCoverage(d,alerts) + renderProducts(d) + renderReadiness(d)
-    + renderDraft(d) + '<div class="bar pages"></div></div>';
+    + renderDraft(d) + renderInstallPrompt(d) + '<div class="bar pages"></div></div>';
 }
 
 async function copyLlms(btn){

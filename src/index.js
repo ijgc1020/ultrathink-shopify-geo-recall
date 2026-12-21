@@ -289,33 +289,38 @@ async function proxyStaticAsset(request, ctx, cfg) {
     try {
       const hit = await edgeCache.match(cacheKey);
       if (hit) {
-        if (!range || !cfg.acceptRanges || range.includes(',')) {
-          const is304 = !range && etagMatches(inm, hit.headers.get('etag'));
+        if (!range || !cfg.acceptRanges) {
+          const is304 = etagMatches(inm, hit.headers.get('etag'));
           if (is304 || request.method === 'HEAD') {
             hit.body?.cancel?.().catch?.(() => {});
             return new Response(null, { status: is304 ? 304 : 200, headers: hit.headers });
           }
           return hit;
         }
-        const buf = new Uint8Array(await hit.arrayBuffer());
-        const parsed = parseByteRange(range, buf.byteLength);
-        if (parsed === 'invalid') {
-          return new Response(null, {
-            status: 416,
-            headers: {
-              'content-range': `bytes */${buf.byteLength}`,
-              'cache-control': cfg.cacheControl,
-              ...BASE_SEC_HEADERS,
-              ...cfg.extraHeaders,
-            },
-          });
-        }
-        if (parsed !== 'multi') {
-          const slice = buf.subarray(parsed.start, parsed.end + 1);
-          const rHeaders = new Headers(hit.headers);
-          rHeaders.set('content-range', `bytes ${parsed.start}-${parsed.end}/${buf.byteLength}`);
-          rHeaders.set('content-length', String(slice.byteLength));
-          return new Response(request.method === 'HEAD' ? null : slice, { status: 206, headers: rHeaders });
+        if (range.includes(',')) {
+          // Multi-range: cancel cached stream before buffering into RAM and fall through to upstream
+          hit.body?.cancel?.().catch?.(() => {});
+        } else {
+          const buf = new Uint8Array(await hit.arrayBuffer());
+          const parsed = parseByteRange(range, buf.byteLength);
+          if (parsed === 'invalid') {
+            return new Response(null, {
+              status: 416,
+              headers: {
+                'content-range': `bytes */${buf.byteLength}`,
+                'cache-control': cfg.cacheControl,
+                ...BASE_SEC_HEADERS,
+                ...cfg.extraHeaders,
+              },
+            });
+          }
+          if (parsed !== 'multi') {
+            const slice = buf.subarray(parsed.start, parsed.end + 1);
+            const rHeaders = new Headers(hit.headers);
+            rHeaders.set('content-range', `bytes ${parsed.start}-${parsed.end}/${buf.byteLength}`);
+            rHeaders.set('content-length', String(slice.byteLength));
+            return new Response(request.method === 'HEAD' ? null : slice, { status: 206, headers: rHeaders });
+          }
         }
       }
     } catch {}
