@@ -694,7 +694,7 @@ test('recall_feeds retains last-good snapshot up to 3600s on refresh outage (L1 
     t.mock.method(globalThis, 'fetch', async (url) => (url.includes('economie.gouv.fr') ? mockResponse({ results: [recent] }) : unavailable()));
     const seeded = await modA.recallSnapshot();
     assert.equal(seeded.records.length, 1);
-    assert(cacheStore.has('https://cache.ultrathink.internal/recalls-v4/FR_RAPPELCONSO'));
+    assert(cacheStore.has('https://app.eurocompliancestudio.com/__edge_cache/recalls-v4/FR_RAPPELCONSO'));
 
     // Cold isolate 40 minutes later while upstream throws network error
     now = baseTime + 2400_000;

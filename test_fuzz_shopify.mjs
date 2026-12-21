@@ -120,8 +120,11 @@ test('Fuzz: parseByteRange & sanitizeStoreDomain handle 500 adversarial inputs s
     '10.0.0.1.sslip.io',
     'shop.xip.io',
     'test.localtest.me',
+    'localtest.me',
     'app.lvh.me',
+    'lvh.me',
     'store.vcap.me',
+    'vcap.me',
     'eurocompliancestudio.com',
     'evil.local',
     '169.254.169.254',
@@ -147,7 +150,10 @@ test('v1.8.6 regressions: OPTIONS preflight, multi-range avoids RAM buffering, r
     const u = String(url);
     if (u.includes('raw.githubusercontent.com')) {
       upstreamFetched++;
-      return new Response('multi-part', { status: 206, headers: { 'content-range': 'bytes 0-3/16' } });
+      return new Response('--b\r\nContent-Range: bytes 0-3/16\r\n\r\n0123\r\n--b--', {
+        status: 206,
+        headers: { 'content-type': 'multipart/byteranges; boundary=b' },
+      });
     }
     if (u.includes('/admin/api/') && u.includes('/graphql.json')) {
       return new Response('Unauthorized', { status: 401 });
@@ -170,9 +176,10 @@ test('v1.8.6 regressions: OPTIONS preflight, multi-range avoids RAM buffering, r
       headers: { range: 'bytes=0-3, 6-9' },
     }), {}, {});
     assert.equal(multiRes.status, 206);
+    assert.equal(multiRes.headers.get('content-type'), 'multipart/byteranges; boundary=b');
     assert.equal(arrayBufCalled, false, 'Multi-range must NOT buffer full video into Worker RAM');
     assert.equal(upstreamFetched, 1, 'Multi-range hit falls through cleanly to upstream');
-    assert.equal(await multiRes.text(), 'multi-part');
+    assert.match(await multiRes.text(), /Content-Range: bytes 0-3\/16/);
   } finally {
     globalThis.caches = origCaches;
   }

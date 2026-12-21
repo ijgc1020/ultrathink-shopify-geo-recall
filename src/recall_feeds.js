@@ -134,7 +134,7 @@ async function readFeed(feed, ctx) {
   let l2Fallback = null;
 
   const cache = globalThis.caches?.default;
-  const key = new Request('https://cache.ultrathink.internal/recalls-v4/' + feed.source);
+  const key = new Request('https://app.eurocompliancestudio.com/__edge_cache/recalls-v4/' + feed.source);
   if (cache) {
     try {
       const item = await cache.match(key);

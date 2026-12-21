@@ -358,8 +358,10 @@ async function proxyStaticAsset(request, ctx, cfg) {
     return json({ error: cfg.errorMessage }, cfg.fallbackStatus, cfg.extraHeaders || {}, request);
   }
 
+  const upstreamCt = upstream.headers.get('content-type') || '';
+  const resolvedCt = upstream.status === 206 && /^multipart\/byteranges\b/i.test(upstreamCt) ? upstreamCt : cfg.contentType;
   const headers = new Headers({
-    'content-type': cfg.contentType,
+    'content-type': resolvedCt,
     'cache-control': cfg.cacheControl,
     ...BASE_SEC_HEADERS,
     ...cfg.extraHeaders,
@@ -706,15 +708,19 @@ async function handleRequest(request, env, ctx) {
         if (after) {
           if (!session?.accessToken) return respond({ error: 'Open Shopify Admin to load another page.' }, 401);
           if (after.length > 2048) return respond({ error: 'Invalid catalog page.' }, 400);
+          let planUnauthorized = false;
           let planRevoked = false;
           const plan = await fetchActiveAppSubscriptions(session.shop, session.accessToken, apiVersion).catch((err) => {
-            if (err?.status === 401 && session.tokenCacheKey) tokenExchangeCache.delete(session.tokenCacheKey);
-            if (session.authMode === 'oauth_cookie' && err?.status === 401) planRevoked = true;
+            if (err?.status === 401) {
+              planUnauthorized = true;
+              if (session.tokenCacheKey) tokenExchangeCache.delete(session.tokenCacheKey);
+              if (session.authMode === 'oauth_cookie') planRevoked = true;
+            }
             return null;
           });
           if (!plan) {
-            return planRevoked
-              ? respond({ error: 'The Admin session ended. Reopen this app in Shopify.' }, 401, { 'set-cookie': CLEAR_SESSION_COOKIE })
+            return planUnauthorized
+              ? respond({ error: 'The Admin session ended. Reopen this app in Shopify.' }, 401, planRevoked ? { 'set-cookie': CLEAR_SESSION_COOKIE } : {})
               : respond({ error: 'Could not verify your plan. Try again in Shopify.' }, 503);
           }
           if (!plan.is_pro) return respond({ error: 'Additional catalog pages require an active Pro plan.' }, 403);

@@ -10,7 +10,10 @@ const BLOCKED_DOMAIN_SUFFIXES = [
   '.local', '.internal', '.localhost', '.lan', '.arpa', '.eurocompliancestudio.com',
   '.nip.io', '.sslip.io', '.xip.io', '.localtest.me', '.lvh.me', '.vcap.me', '.metadata.goog',
 ];
-const BLOCKED_EXACT_HOSTS = new Set(['eurocompliancestudio.com', 'metadata.google.internal', 'metadata.goog']);
+const BLOCKED_EXACT_HOSTS = new Set([
+  'eurocompliancestudio.com', 'metadata.google.internal', 'metadata.goog',
+  'localtest.me', 'lvh.me', 'vcap.me',
+]);
 const DEFAULT_API_VERSION = '2026-01';
 const ADMIN_GRAPHQL_TIMEOUT_MS = 6000;
 const UPSTREAM_FETCH_TIMEOUT_MS = 5000;
