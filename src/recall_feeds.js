@@ -7,12 +7,47 @@ export const matchCatalogRecalls = (products, records) => matcher.matchCatalogRe
 /** Small independent snapshots. A failed source is never counted as an all-clear. */
 const MEMORY_TTL_MS = 300_000;
 const EDGE_TTL_SEC = 1800;
+const STALE_IF_ERROR_SEC = 3600;
+const STALE_IF_ERROR_MS = STALE_IF_ERROR_SEC * 1000;
 const RETRY_MS = 30_000;
 const TIMEOUT_MS = 5000;
 const DAY_MS = 86_400_000;
 const CPSC_LOOKBACK_MS = 180 * DAY_MS;
+const RETRYABLE_FEED_STATUSES = new Set([0, 429, 502, 503, 504]);
 const utcDay = (time) => new Date(time).toISOString().slice(0, 10);
 const memory = new Map();
+
+function jitteredDelayMs(retryAfterHeader, baseMs = 80) {
+  const ra = Number(retryAfterHeader);
+  const base = Number.isFinite(ra) && ra > 0 ? Math.min(1000, Math.round(ra * 1000)) : baseMs;
+  return Math.min(1200, base + Math.floor(Math.random() * 80));
+}
+
+async function fetchFeedWithRetry(url) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let response;
+    try {
+      response = await fetch(url, {
+        headers: { accept: 'application/json', 'user-agent': 'UltrathinkShopifyApp/2.0' },
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+      });
+    } catch (err) {
+      if (attempt === 0 && err?.name !== 'AbortError' && err?.name !== 'TimeoutError') {
+        await new Promise((r) => setTimeout(r, jitteredDelayMs(null, 80)));
+        continue;
+      }
+      throw err;
+    }
+    if (RETRYABLE_FEED_STATUSES.has(response.status) && attempt === 0) {
+      const waitMs = jitteredDelayMs(response.headers?.get?.('retry-after'), 80);
+      response.body?.cancel?.().catch?.(() => {});
+      await new Promise((r) => setTimeout(r, waitMs));
+      continue;
+    }
+    return response;
+  }
+  return null;
+}
 
 function invalidRow(value) {
   return !value || typeof value !== 'object' || Array.isArray(value) || value.partial || value.error ||
@@ -93,7 +128,10 @@ function remember(snapshot) {
 async function readFeed(feed, ctx) {
   const now = Date.now();
   const memo = memory.get(feed.source);
-  if (memo && now - memo.fetched_at < (memo.available ? MEMORY_TTL_MS : RETRY_MS)) return memo;
+  if (memo && now < (memo.next_check_at ?? (memo.fetched_at + (memo.available ? MEMORY_TTL_MS : RETRY_MS)))) return memo;
+
+  const l1Fallback = memo && memo.available && memo.rows.length && now - memo.fetched_at <= STALE_IF_ERROR_MS ? memo : null;
+  let l2Fallback = null;
 
   const cache = globalThis.caches?.default;
   const key = new Request('https://cache.ultrathink.internal/recalls-v4/' + feed.source);
@@ -101,30 +139,72 @@ async function readFeed(feed, ctx) {
     try {
       const item = await cache.match(key);
       const stored = item && await item.json();
-      if (stored?.source === feed.source && Array.isArray(stored.rows) && now - stored.fetched_at < EDGE_TTL_SEC * 1000) {
-        return remember(stored);
+      if (stored?.source === feed.source && Array.isArray(stored.rows)) {
+        const age = now - stored.fetched_at;
+        if (age < EDGE_TTL_SEC * 1000) {
+          return remember({
+            source: stored.source, name: stored.name || feed.name, fetched_at: stored.fetched_at,
+            available: true, rows: stored.rows, next_check_at: now + MEMORY_TTL_MS,
+          });
+        }
+        if (stored.rows.length && age <= STALE_IF_ERROR_MS) {
+          l2Fallback = stored;
+        }
       }
     } catch { /* A cache miss must fall through to the source. */ }
   }
 
-  const snapshot = { source: feed.source, name: feed.name, fetched_at: now, available: false, rows: [] };
-  try {
-    const response = await fetch(feed.url(now), {
-      headers: { accept: 'application/json', 'user-agent': 'UltrathinkShopifyApp/2.0' },
-      signal: AbortSignal.timeout(TIMEOUT_MS),
+  const staleFallback = l1Fallback && l2Fallback
+    ? (l1Fallback.fetched_at >= l2Fallback.fetched_at ? l1Fallback : l2Fallback)
+    : (l1Fallback || l2Fallback);
+
+  const fallbackOrEmpty = () => {
+    if (staleFallback) {
+      return remember({
+        source: staleFallback.source,
+        name: staleFallback.name || feed.name,
+        fetched_at: staleFallback.fetched_at,
+        available: true,
+        stale: true,
+        rows: staleFallback.rows,
+        next_check_at: now + RETRY_MS,
+      });
+    }
+    return remember({
+      source: feed.source,
+      name: feed.name,
+      fetched_at: now,
+      available: false,
+      rows: [],
+      next_check_at: now + RETRY_MS,
     });
-    if (response.status !== 200 || response.headers.has('content-range')) {
-      response.body?.cancel().catch(() => {});
-      return remember(snapshot);
+  };
+
+  const snapshot = {
+    source: feed.source,
+    name: feed.name,
+    fetched_at: now,
+    available: false,
+    rows: [],
+    next_check_at: now + MEMORY_TTL_MS,
+  };
+  try {
+    const response = await fetchFeedWithRetry(feed.url(now));
+    if (!response || response.status !== 200 || response.headers.has('content-range')) {
+      response?.body?.cancel?.().catch?.(() => {});
+      return fallbackOrEmpty();
     }
     const rows = feed.parse(await response.json(), now, feed.limit);
     snapshot.rows = rows.filter((record) => record.gtins.length || matcher.usableBrand(record.brand)).slice(0, feed.limit);
     snapshot.available = true;
-  } catch { return remember(snapshot); }
+  } catch {
+    return fallbackOrEmpty();
+  }
 
   if (cache && snapshot.rows.length) {
-    const save = Promise.resolve().then(() => cache.put(key, Response.json(snapshot, {
-      headers: { 'cache-control': 'public, max-age=' + EDGE_TTL_SEC },
+    const { next_check_at: _nc, ...toCache } = snapshot;
+    const save = Promise.resolve().then(() => cache.put(key, Response.json(toCache, {
+      headers: { 'cache-control': 'public, max-age=' + STALE_IF_ERROR_SEC },
     }))).catch(() => {});
     if (ctx?.waitUntil) ctx.waitUntil(save);
     else await save;
@@ -135,7 +215,7 @@ async function readFeed(feed, ctx) {
 export async function recallSnapshot(ctx) {
   const snapshots = await Promise.all(feeds.map((feed) => readFeed(feed, ctx)));
   return {
-    sources: snapshots.map(({ rows, ...info }) => ({
+    sources: snapshots.map(({ rows, next_check_at: _nc, ...info }) => ({
       ...info, notices: rows.length, with_barcodes: rows.filter((r) => r.gtins.length).length,
     })),
     records: snapshots.flatMap(({ rows }) => rows.map((row) => ({ ...row, gtins: [...row.gtins] }))),

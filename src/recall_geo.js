@@ -6,7 +6,11 @@ import { matchCatalogRecalls, numericIdentifier, recallSnapshot } from './recall
 export { fetchDirectGlobalRecalls, matchCatalogRecalls } from './recall_feeds.js';
 
 const PUBLIC_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
-const BLOCKED_DOMAIN_SUFFIXES = ['.local', '.internal', '.localhost', '.lan', '.arpa', '.eurocompliancestudio.com'];
+const BLOCKED_DOMAIN_SUFFIXES = [
+  '.local', '.internal', '.localhost', '.lan', '.arpa', '.eurocompliancestudio.com',
+  '.nip.io', '.sslip.io', '.xip.io', '.localtest.me', '.lvh.me', '.vcap.me', '.metadata.goog',
+];
+const BLOCKED_EXACT_HOSTS = new Set(['eurocompliancestudio.com', 'metadata.google.internal', 'metadata.goog']);
 const DEFAULT_API_VERSION = '2026-01';
 const ADMIN_GRAPHQL_TIMEOUT_MS = 6000;
 const UPSTREAM_FETCH_TIMEOUT_MS = 5000;
@@ -52,7 +56,7 @@ export function sanitizeStoreDomain(raw) {
     dom.length > 253 || !PUBLIC_HOST_RE.test(dom) || !/[a-z]/.test(dom.split('.').at(-1)) ||
     /^0x[0-9a-f]+$/.test(dom.split('.').at(-1)) ||
     /^[0-9.]+$/.test(dom) ||
-    dom === 'eurocompliancestudio.com' ||
+    BLOCKED_EXACT_HOSTS.has(dom) ||
     BLOCKED_DOMAIN_SUFFIXES.some((s) => dom.endsWith(s))
   ) {
     throw new Error('Invalid public Shopify store domain');
@@ -80,14 +84,24 @@ async function fetchAdminGraphql(shop, accessToken, apiVersion, payload) {
   const body = JSON.stringify(payload);
   const headers = { 'content-type': 'application/json', 'x-shopify-access-token': accessToken };
   const signal = AbortSignal.timeout(ADMIN_GRAPHQL_TIMEOUT_MS);
+  const withJitter = (baseMs) => Math.min(1500, baseMs + Math.floor(Math.random() * 120));
   for (let attempt = 0; attempt < 2; attempt++) {
-    const resp = await fetch(url, { method: 'POST', redirect: 'error', headers, body, signal });
-    const retryableHttp = resp.status === 429 || resp.status === 502 || (resp.status === 503 && resp.headers.has('retry-after'));
+    let resp;
+    try {
+      resp = await fetch(url, { method: 'POST', redirect: 'error', headers, body, signal });
+    } catch (err) {
+      if (attempt === 0 && err?.name !== 'AbortError' && err?.name !== 'TimeoutError') {
+        await new Promise((r) => setTimeout(r, withJitter(120)));
+        continue;
+      }
+      throw err;
+    }
+    const retryableHttp = resp.status === 0 || resp.status === 429 || resp.status === 502 || resp.status === 503 || resp.status === 504;
     if (retryableHttp && attempt === 0) {
       const ra = Number(resp.headers.get('retry-after'));
-      const waitMs = Number.isFinite(ra) && ra > 0 ? Math.min(1500, Math.round(ra * 1000)) : 250;
+      const baseMs = Number.isFinite(ra) && ra > 0 ? Math.min(1200, Math.round(ra * 1000)) : 120;
       cancelBody(resp);
-      await new Promise((r) => setTimeout(r, waitMs));
+      await new Promise((r) => setTimeout(r, withJitter(baseMs)));
       continue;
     }
     if (!resp.ok) return { ok: false, status: resp.status, resp, json: null };
@@ -95,7 +109,7 @@ async function fetchAdminGraphql(shop, accessToken, apiVersion, payload) {
     const throttled = Array.isArray(json?.errors) && json.errors.length > 0 &&
       json.errors.every((e) => e?.extensions?.code === 'THROTTLED');
     if (throttled && attempt === 0) {
-      await new Promise((r) => setTimeout(r, 300));
+      await new Promise((r) => setTimeout(r, withJitter(200)));
       continue;
     }
     return { ok: true, status: resp.status, resp, json };

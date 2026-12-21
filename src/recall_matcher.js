@@ -28,7 +28,7 @@ export function createRecallMatcher() {
       const byGtin14 = new Map();
       const bySku = new Map();
       const brandByToken = new Map();
-      const notices = new Array(list.length);
+      const notices = Array.from({ length: list.length });
       for (let r = 0; r < list.length; r++) {
         const record = list[r];
         const brand = this.usableBrand(record.brand);

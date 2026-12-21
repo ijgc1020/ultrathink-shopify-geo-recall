@@ -5,7 +5,7 @@ import worker from './src/index.js';
 import {
   buildScanReport, fetchActiveAppSubscriptions, generateStoreLlmsTxt, matchCatalogRecalls, scanShopifyStore, sanitizeStoreDomain,
 } from './src/recall_geo.js';
-import { sealTokenCookie } from './src/shopify_crypto.js';
+import { sealTokenCookie, timingSafeEqualBytes, timingSafeEqualStrings } from './src/shopify_crypto.js';
 import crypto from 'node:crypto';
 
 const domain = 'catalog.example';
@@ -42,9 +42,11 @@ test('RappelConso reads every first field, never the lot or date, and tracks eac
   assert.equal(snapshot.sources[1].available, false);
   assert.equal(snapshot.sources[1].notices, 0);
   assert.equal(matchCatalogRecalls([product],snapshot.records)[0].match_kind, 'barcode');
+  const afterFirst = requests.length;
+  assert.equal(afterFirst, 3);
   snapshot.records[0].gtins.splice(0);
   assert.equal((await recallSnapshot()).records[0].gtins.length, 2);
-  assert.equal(requests.length, 2);
+  assert.equal(requests.length, afterFirst);
 });
 
 test('US product UPC fields and manufacturer-only notices are distinct', async (t) => {
@@ -558,7 +560,7 @@ test('proxyStaticAsset parses byte ranges on cached assets for 206, HEAD, 416, a
   }
 });
 
-test('fetchAdminGraphql retries once on 429, 503 with Retry-After, and GraphQL THROTTLED', async (t) => {
+test('fetchAdminGraphql retries once with jitter on 0/429/502/503/504 and GraphQL THROTTLED, never on 401', async (t) => {
   const origSetTimeout = globalThis.setTimeout;
   t.mock.method(globalThis, 'setTimeout', (fn) => origSetTimeout(fn, 0));
   const okPayload = () => Response.json({
@@ -588,13 +590,39 @@ test('fetchAdminGraphql retries once on 429, 503 with Retry-After, and GraphQL T
   assert.equal(calls, 2);
   assert.equal(r503Ra.is_pro, true);
 
-  // 3. 503 without Retry-After -> no retry, immediate failure
+  // 3. 503 without Retry-After -> bounded 1-retry -> fails 503 if still down, recovers if 2nd succeeds
   calls = 0;
   t.mock.method(globalThis, 'fetch', async () => { calls++; return new Response('Down', { status: 503 }); });
   await assert.rejects(() => fetchActiveAppSubscriptions(shop, 'tok'), /503/);
+  assert.equal(calls, 2);
+
+  calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => (++calls === 1 ? new Response('Down', { status: 503 }) : okPayload()));
+  assert.equal((await fetchActiveAppSubscriptions(shop, 'tok')).is_pro, true);
+  assert.equal(calls, 2);
+
+  // 4. 504 Gateway Timeout -> retry -> 200
+  calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => (++calls === 1 ? new Response('Timeout', { status: 504 }) : okPayload()));
+  assert.equal((await fetchActiveAppSubscriptions(shop, 'tok')).is_pro, true);
+  assert.equal(calls, 2);
+
+  // 5. Transient network failure (status 0 throw) -> retry -> 200
+  calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    if (++calls === 1) throw new TypeError('network reset');
+    return okPayload();
+  });
+  assert.equal((await fetchActiveAppSubscriptions(shop, 'tok')).is_pro, true);
+  assert.equal(calls, 2);
+
+  // 6. Non-transient 401 -> no retry
+  calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => { calls++; return new Response('Unauthorized', { status: 401 }); });
+  await assert.rejects(() => fetchActiveAppSubscriptions(shop, 'tok'), /401/);
   assert.equal(calls, 1);
 
-  // 4. GraphQL THROTTLED -> retry -> 200
+  // 7. GraphQL THROTTLED -> retry -> 200
   calls = 0;
   t.mock.method(globalThis, 'fetch', async () => (++calls === 1
     ? Response.json({ errors: [{ message: 'Throttled', extensions: { code: 'THROTTLED' } }] })
@@ -602,4 +630,227 @@ test('fetchAdminGraphql retries once on 429, 503 with Retry-After, and GraphQL T
   const rThrottled = await fetchActiveAppSubscriptions(shop, 'tok');
   assert.equal(calls, 2);
   assert.equal(rThrottled.is_pro, true);
+});
+
+test('recall_feeds retains last-good snapshot up to 3600s on refresh outage (L1 + L2) and retries transient errors once', async (t) => {
+  const origSetTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn) => origSetTimeout(fn, 0));
+  let now = Date.parse('2026-12-21T12:00:00Z');
+  t.mock.method(Date, 'now', () => now);
+
+  // L1 stale-if-error + transient 504 recovery + 3600s hard cap
+  const { recallSnapshot } = await import('./src/recall_feeds.js?stale-l1');
+  let mode = 'flaky_ok';
+  let frCalls = 0;
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    if (!url.includes('economie.gouv.fr')) return unavailable();
+    frCalls++;
+    if (mode === 'flaky_ok') {
+      return frCalls === 1 ? new Response('Gateway Timeout', { status: 504 }) : mockResponse({ results: [recent] });
+    }
+    return new Response('Upstream outage', { status: 503 });
+  });
+
+  // Initial fetch recovers on bounded 1-retry after 504
+  const first = await recallSnapshot();
+  assert.equal(frCalls, 2);
+  assert.equal(first.sources[0].available, true);
+  assert.equal(first.records.length, 1);
+
+  // Advance 6 minutes (past 5m L1 TTL, within 3600s stale-if-error) while upstream is down
+  mode = 'outage';
+  now += 360_000;
+  const stale = await recallSnapshot();
+  assert.equal(frCalls, 4, 'Should attempt refresh + 1 bounded retry');
+  assert.equal(stale.sources[0].available, true, 'Must serve last-good snapshot instead of negative-caching outage');
+  assert.equal(stale.sources[0].stale, true);
+  assert.equal(stale.records.length, 1);
+
+  // Within 30s cooldown, served immediately from L1 without hammering failing upstream
+  now += 10_000;
+  const cooled = await recallSnapshot();
+  assert.equal(frCalls, 4);
+  assert.equal(cooled.records.length, 1);
+
+  // Past 3600s from original fetched_at -> stale window expires and fails closed
+  now = Date.parse('2026-12-21T13:01:00Z');
+  const expired = await recallSnapshot();
+  assert.equal(expired.sources[0].available, false);
+  assert.equal(expired.records.length, 0);
+
+  // L2 stale-if-error recovery on cold isolate when cache entry is 2400s old (>1800s fresh TTL, <=3600s stale TTL)
+  const cacheStore = new Map();
+  const origCaches = globalThis.caches;
+  const baseTime = Date.parse('2026-12-21T15:00:00Z');
+  now = baseTime;
+  globalThis.caches = {
+    default: {
+      async match(req) { const r = cacheStore.get(req.url); return r ? r.clone() : undefined; },
+      async put(req, resp) { cacheStore.set(req.url, resp.clone()); },
+    },
+  };
+  try {
+    const modA = await import('./src/recall_feeds.js?stale-l2-writer');
+    t.mock.method(globalThis, 'fetch', async (url) => (url.includes('economie.gouv.fr') ? mockResponse({ results: [recent] }) : unavailable()));
+    const seeded = await modA.recallSnapshot();
+    assert.equal(seeded.records.length, 1);
+    assert(cacheStore.has('https://cache.ultrathink.internal/recalls-v4/FR_RAPPELCONSO'));
+
+    // Cold isolate 40 minutes later while upstream throws network error
+    now = baseTime + 2400_000;
+    const modB = await import('./src/recall_feeds.js?stale-l2-reader');
+    t.mock.method(globalThis, 'fetch', async () => { throw new TypeError('upstream unreachable'); });
+    const l2Recovered = await modB.recallSnapshot();
+    assert.equal(l2Recovered.sources[0].available, true);
+    assert.equal(l2Recovered.sources[0].stale, true);
+    assert.equal(l2Recovered.records.length, 1);
+  } finally {
+    globalThis.caches = origCaches;
+  }
+});
+
+test('top-level crash guard logs sanitized 1-line JSON and returns safe 500 JSON/HTML without leaking secrets', async (t) => {
+  const logged = [];
+  t.mock.method(console, 'error', (line) => logged.push(String(line)));
+  const poisonEnv = {};
+  Object.defineProperty(poisonEnv, 'SHOPIFY_API_KEY', {
+    get() { throw new Error('boom shpat_supersecret12345 Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig'); },
+  });
+
+  // API request -> 500 JSON
+  const apiRes = await worker.fetch(
+    new Request('https://app.eurocompliancestudio.com/api/scan?shop=acme.myshopify.com&token=secret_query', {
+      headers: { cookie: 'ut_shopify_sess=topsecretcookie', authorization: 'Bearer eyJsecret.jwt.token' },
+    }),
+    poisonEnv,
+    {},
+  );
+  assert.equal(apiRes.status, 500);
+  assert.equal(apiRes.headers.get('x-permitted-cross-domain-policies'), 'none');
+  const apiBody = await apiRes.json();
+  assert.equal(apiBody.code, 'INTERNAL_ERROR');
+  assert(!JSON.stringify(apiBody).includes('shpat_'));
+
+  // Browser HTML request -> branded 500 HTML
+  const htmlRes = await worker.fetch(
+    new Request('https://app.eurocompliancestudio.com/dashboard', { headers: { accept: 'text/html,application/xhtml+xml' } }),
+    poisonEnv,
+    {},
+  );
+  assert.equal(htmlRes.status, 500);
+  assert.equal(htmlRes.headers.get('content-type'), 'text/html; charset=utf-8');
+  assert.equal(htmlRes.headers.get('cache-control'), 'no-store');
+  const htmlBody = await htmlRes.text();
+  assert(htmlBody.includes('Something went wrong'));
+
+  // Verify 1-line JSON console.error entries contain zero secrets, query params, or cookies
+  assert.equal(logged.length, 2);
+  for (const entry of logged) {
+    assert(!entry.includes('\n'), 'Log entry must be single-line JSON');
+    const parsed = JSON.parse(entry);
+    assert.equal(parsed.event, 'unhandled_worker_error');
+    assert.equal(parsed.version, '1.8.5');
+    assert(!entry.includes('shpat_supersecret'));
+    assert(!entry.includes('topsecretcookie'));
+    assert(!entry.includes('secret_query'));
+    assert(!entry.includes('eyJhbGciOiJIUzI1NiJ9'));
+    assert(parsed.message.includes('[REDACTED]'));
+  }
+});
+
+test('public root caches with weak ETag + 304 while ?shop and /app remain private no-store with Link preconnect', async () => {
+  const pub1 = await worker.fetch(new Request('https://app.eurocompliancestudio.com/'), {}, {});
+  assert.equal(pub1.status, 200);
+  assert.equal(pub1.headers.get('cache-control'), 'public, max-age=300, s-maxage=3600, stale-while-revalidate=86400, stale-if-error=86400');
+  assert.equal(pub1.headers.get('x-permitted-cross-domain-policies'), 'none');
+  const etag = pub1.headers.get('etag');
+  assert(etag && etag.startsWith('W/"'), `Expected weak ETag, got ${etag}`);
+
+  const pub304 = await worker.fetch(new Request('https://app.eurocompliancestudio.com/', { headers: { 'if-none-match': etag } }), {}, {});
+  assert.equal(pub304.status, 304);
+  assert.equal(pub304.body, null);
+
+  const pubHead = await worker.fetch(new Request('https://app.eurocompliancestudio.com/', { method: 'HEAD' }), {}, {});
+  assert.equal(pubHead.status, 200);
+  assert.equal(pubHead.headers.get('etag'), etag);
+  assert.equal(pubHead.body, null);
+
+  // ?shop=..., /app, and authenticated / must NEVER be publicly cached
+  for (const [u, init] of [
+    ['https://app.eurocompliancestudio.com/?shop=acme.myshopify.com', {}],
+    ['https://app.eurocompliancestudio.com/app', {}],
+    ['https://app.eurocompliancestudio.com/', { headers: { cookie: 'ut_shopify_sess=abc' } }],
+    ['https://app.eurocompliancestudio.com/', { headers: { authorization: 'Bearer tok' } }],
+  ]) {
+    const res = await worker.fetch(new Request(u, init), {}, {});
+    assert.equal(res.headers.get('cache-control'), 'private, no-store', `Expected private, no-store on ${u}`);
+    assert.equal(res.headers.get('etag'), null, `Must not emit public ETag on ${u}`);
+  }
+  const appRes = await worker.fetch(new Request('https://app.eurocompliancestudio.com/app'), {}, {});
+  assert.equal(appRes.headers.get('link'), '<https://cdn.shopify.com>; rel=preconnect');
+  assert.equal(appRes.headers.get('x-frame-options'), null);
+});
+
+test('AI/agent discovery routes (/llms.txt, /.well-known/ucp, /.well-known/security.txt, favicons) and content-negotiated 404', async () => {
+  const llms = await worker.fetch(new Request('https://app.eurocompliancestudio.com/llms.txt'), {}, {});
+  assert.equal(llms.status, 200);
+  assert.equal(llms.headers.get('content-type'), 'text/markdown; charset=utf-8');
+  assert.equal(llms.headers.get('x-permitted-cross-domain-policies'), 'none');
+  const llmsText = await llms.text();
+  assert(llmsText.startsWith('# GEO & Recall Shield'));
+  assert.equal((await worker.fetch(new Request('https://app.eurocompliancestudio.com/llms.txt', { method: 'HEAD' }), {}, {})).status, 200);
+
+  const ucp = await worker.fetch(new Request('https://app.eurocompliancestudio.com/.well-known/ucp'), {}, {});
+  assert.equal(ucp.status, 200);
+  assert.equal(ucp.headers.get('content-type'), 'application/json; charset=utf-8');
+  const ucpJson = await ucp.json();
+  assert.equal(ucpJson.ucp.version, '2026-08-25');
+  assert(ucpJson.ucp.services['com.eurocompliancestudio.shopify_geo_recall'].length === 1);
+
+  const sec = await worker.fetch(new Request('https://app.eurocompliancestudio.com/.well-known/security.txt'), {}, {});
+  assert.equal(sec.status, 200);
+  assert.equal(sec.headers.get('content-type'), 'text/plain; charset=utf-8');
+  const secText = await sec.text();
+  assert(secText.includes('Contact: mailto:security@eurocompliancestudio.com'));
+  assert(secText.includes('Expires: 2027-12-21T00:00:00.000Z'));
+
+  const favSvg = await worker.fetch(new Request('https://app.eurocompliancestudio.com/favicon.svg'), {}, {});
+  assert.equal(favSvg.status, 200);
+  assert.equal(favSvg.headers.get('content-type'), 'image/svg+xml; charset=utf-8');
+  assert((await favSvg.text()).startsWith('<svg '));
+
+  const favIco = await worker.fetch(new Request('https://app.eurocompliancestudio.com/favicon.ico'), {}, {});
+  assert.equal(favIco.status, 301);
+  assert.equal(favIco.headers.get('location'), '/favicon.svg');
+
+  // Branded HTML 404 for browsers vs JSON 404 for API clients
+  const html404 = await worker.fetch(new Request('https://app.eurocompliancestudio.com/does-not-exist', { headers: { accept: 'text/html,application/xhtml+xml' } }), {}, {});
+  assert.equal(html404.status, 404);
+  assert.equal(html404.headers.get('content-type'), 'text/html; charset=utf-8');
+  assert.equal(html404.headers.get('x-robots-tag'), 'noindex, nofollow');
+  assert((await html404.text()).includes('Page not found'));
+
+  const api404 = await worker.fetch(new Request('https://app.eurocompliancestudio.com/api/does-not-exist', { headers: { accept: 'text/html' } }), {}, {});
+  assert.equal(api404.status, 404);
+  assert.equal(api404.headers.get('content-type'), 'application/json; charset=utf-8');
+  assert.deepEqual(await api404.json(), { error: 'Not found' });
+
+  const json404 = await worker.fetch(new Request('https://app.eurocompliancestudio.com/does-not-exist', { headers: { accept: 'application/json' } }), {}, {});
+  assert.equal(json404.status, 404);
+  assert.equal(json404.headers.get('content-type'), 'application/json; charset=utf-8');
+});
+
+test('timingSafeEqualBytes hashes both inputs with SHA-256 even when lengths differ', async (t) => {
+  let digests = 0;
+  const origDigest = crypto.subtle.digest.bind(crypto.subtle);
+  t.mock.method(crypto.subtle, 'digest', async (alg, data) => {
+    if (alg === 'SHA-256') digests++;
+    return origDigest(alg, data);
+  });
+  assert.equal(await timingSafeEqualBytes(new Uint8Array([1, 2]), new Uint8Array([1, 2, 3, 4])), false);
+  assert.equal(digests, 2, 'Both inputs must be SHA-256 hashed regardless of length mismatch');
+  assert.equal(await timingSafeEqualBytes(new Uint8Array(0), new Uint8Array(0)), true);
+  assert.equal(await timingSafeEqualBytes(null, new Uint8Array([1])), false);
+  assert.equal(await timingSafeEqualStrings('same', 'same'), true);
+  assert.equal(await timingSafeEqualStrings('short', 'much-longer-string'), false);
 });

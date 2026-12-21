@@ -1,3 +1,4 @@
+import pkg from '../package.json' with { type: 'json' };
 import { recallSnapshot } from './recall_feeds.js';
 import { renderAppHtml } from './app_view.js';
 /** Ultrathink GEO & Recall Shield — Production Cloudflare Worker Shopify App (0% Rev Share <$1M). */
@@ -25,6 +26,7 @@ import {
   verifyWebhookHmac,
 } from './shopify_crypto.js';
 
+const APP_VERSION = pkg.version;
 const DEFAULT_CLIENT_ID = 'c0e7a4105741812ff095e69ed281f8ab';
 const DEMO_MP4_SOURCE = 'https://raw.githubusercontent.com/ijgc1020/ultrathink-shopify-geo-recall/main/docs/demo_screencast.mp4';
 const PROOF_RAW_BASE = 'https://raw.githubusercontent.com/ijgc1020/ultrathink-shopify-geo-recall/main/docs/';
@@ -34,6 +36,7 @@ const SESSION_TTL_SEC = 3600;
 const TOKEN_EXCHANGE_TTL_MS = 50_000;
 const MAX_TOKEN_CACHE = 64;
 const MAX_WEBHOOK_BYTES = 262_144;
+const PUBLIC_ROOT_CACHE_CONTROL = 'public, max-age=300, s-maxage=3600, stale-while-revalidate=86400, stale-if-error=86400';
 const CLEAR_STATE_COOKIE = `${STATE_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`;
 const CLEAR_SESSION_COOKIE = `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=None; Max-Age=0`;
 const BASE_SEC_HEADERS = {
@@ -41,6 +44,7 @@ const BASE_SEC_HEADERS = {
   'referrer-policy': 'strict-origin-when-cross-origin',
   'strict-transport-security': 'max-age=31536000; includeSubDomains',
   'permissions-policy': 'camera=(), microphone=(), geolocation=()',
+  'x-permitted-cross-domain-policies': 'none',
 };
 const ALLOWED_CORS_ORIGINS = new Set([
   'https://app.eurocompliancestudio.com',
@@ -67,6 +71,120 @@ const SITEMAP_XML = [
   '</urlset>',
   '',
 ].join('\n');
+const LLMS_TXT = [
+  '# GEO & Recall Shield for Shopify — Ultrathink Labs',
+  '',
+  '> Screen Shopify product catalogs against recent FR RappelConso and US CPSC recall notices, audit AI-shopping readiness, and generate a clean storefront `llms.txt` draft.',
+  '',
+  '## Public Endpoints',
+  '- [Standalone Scanner](https://app.eurocompliancestudio.com/): Read-only storefront scanner and local CSV recall checker.',
+  '- [Catalog Scan API](https://app.eurocompliancestudio.com/api/scan?shop=example.myshopify.com): Public JSON scan of up to 25 storefront products.',
+  '- [Recall Snapshot API](https://app.eurocompliancestudio.com/api/recall-snapshot): Normalized recent FR RappelConso and US CPSC recall notices.',
+  '- [Health Check](https://app.eurocompliancestudio.com/health): Service status and version metadata.',
+  '- [Google UCP Profile](https://app.eurocompliancestudio.com/.well-known/ucp): Machine-readable commerce capability manifest.',
+  '- [Security Policy](https://app.eurocompliancestudio.com/.well-known/security.txt): RFC 9116 vulnerability disclosure details.',
+  '',
+  '## Plans & Policies',
+  '- Free Starter: $0/month (up to 25 public products per scan).',
+  '- Pro Plan: $14/month via Shopify Managed Pricing with a 7-day free trial (paginated Admin GraphQL batches of 50).',
+  '- [Privacy Policy](https://eurocompliancestudio.com/privacy)',
+  '- [Terms of Service](https://eurocompliancestudio.com/terms)',
+  '- [EuroCompliance Studio](https://eurocompliancestudio.com/studio)',
+  '',
+].join('\n');
+const UCP_MANIFEST = JSON.stringify({
+  ucp: {
+    version: '2026-08-25',
+    payment_handlers: {},
+    services: {
+      'com.eurocompliancestudio.shopify_geo_recall': [
+        {
+          version: '2026-08-25',
+          spec: 'https://app.eurocompliancestudio.com/llms.txt',
+          transport: 'rest',
+          schema: 'https://eurocompliancestudio.com/openapi.json',
+          endpoint: 'https://app.eurocompliancestudio.com',
+        },
+      ],
+    },
+    capabilities: {
+      'com.eurocompliancestudio.commerce.recall_screening': [
+        { version: '2026-08-25', schema: 'https://eurocompliancestudio.com/schemas/ucp-audit.json' },
+      ],
+      'com.eurocompliancestudio.commerce.llms_txt_generation': [
+        { version: '2026-08-25', schema: 'https://eurocompliancestudio.com/schemas/ucp-audit.json' },
+      ],
+    },
+  },
+  keys: [],
+});
+const SECURITY_TXT = [
+  'Contact: mailto:security@eurocompliancestudio.com',
+  'Expires: 2027-12-21T00:00:00.000Z',
+  'Preferred-Languages: en, fr, de, es',
+  'Canonical: https://app.eurocompliancestudio.com/.well-known/security.txt',
+  'Policy: https://eurocompliancestudio.com/terms',
+  '',
+].join('\n');
+const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#101615"/><path d="M16 5.5 25 9.2v6.6c0 5.4-3.8 9.6-9 10.7-5.2-1.1-9-5.3-9-10.7V9.2L16 5.5z" fill="none" stroke="#6ce2b4" stroke-width="2.2"/><path d="m12.3 16.2 2.5 2.5 5-5.2" fill="none" stroke="#ffffff" stroke-width="2.2"/></svg>`;
+
+function renderErrorHtml(status, heading, message) {
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta name="robots" content="noindex, nofollow" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <title>${status} · ${heading} · GEO &amp; Recall Shield</title>
+  <style>
+    :root{color-scheme:dark;--bg:#101615;--panel:#171e1c;--line:#313d39;--ink:#f2f6f4;--muted:#b1bfba;--accent:#6ce2b4;--btn:#09251c}
+    *{box-sizing:border-box}
+    body{margin:0;min-height:100vh;display:grid;place-items:center;padding:24px;background:var(--bg);color:var(--ink);font:400 15px/1.55 "Segoe UI",system-ui,sans-serif}
+    main{max-width:480px;width:100%;background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:32px}
+    .code{font:600 13px/1 "Cascadia Mono",Consolas,monospace;color:var(--accent);letter-spacing:.08em;text-transform:uppercase}
+    h1{margin:10px 0 12px;font-size:26px;line-height:1.2;letter-spacing:-.02em}
+    p{margin:0 0 24px;color:var(--muted)}
+    a{display:inline-flex;align-items:center;min-height:44px;padding:10px 18px;border-radius:8px;background:var(--accent);color:var(--btn);font-weight:600;text-decoration:none}
+    a:hover{background:#95efcd}
+  </style>
+</head>
+<body>
+  <main>
+    <div class="code">HTTP ${status}</div>
+    <h1>${heading}</h1>
+    <p>${message}</p>
+    <a href="/">Return to GEO &amp; Recall Shield</a>
+  </main>
+</body>
+</html>`;
+}
+
+const NOT_FOUND_HTML = renderErrorHtml(
+  404,
+  'Page not found',
+  'The requested page does not exist on app.eurocompliancestudio.com. Return to the scanner to review a Shopify storefront.',
+);
+const SERVER_ERROR_HTML = renderErrorHtml(
+  500,
+  'Something went wrong',
+  'An unexpected error interrupted this request. Please try again in a moment.',
+);
+
+function wantsHtml(request, path) {
+  if (path.startsWith('/api/') || path.startsWith('/webhooks/') || path.startsWith('/app/webhooks/') || path.startsWith('/.well-known/')) {
+    return false;
+  }
+  const accept = String(request?.headers?.get('accept') || '').toLowerCase();
+  return accept.includes('text/html') && !accept.startsWith('application/json');
+}
+
+function sanitizeErrorMessage(err) {
+  return String(err?.message || 'Internal error')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\b(?:shpat_|shpca_|shpss_|Bearer\s+|eyJ)[A-Za-z0-9._-]{4,}/gi, '[REDACTED]')
+    .slice(0, 200);
+}
 
 const tokenExchangeCache = new Map();
 
@@ -100,7 +218,19 @@ function normalizeShopParam(raw) {
 function buildEmbeddedCsp(shopParam) {
   const safeShop = isValidShopDomain(shopParam) ? shopParam.toLowerCase() : '';
   const ancestors = safeShop ? `https://${safeShop} https://admin.shopify.com` : 'https://admin.shopify.com';
-  return `frame-ancestors ${ancestors}; base-uri 'self'; object-src 'none'; form-action 'self' https://admin.shopify.com; upgrade-insecure-requests;`;
+  return [
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline' https://cdn.shopify.com https://static.cloudflareinsights.com",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: https://cdn.shopify.com",
+    "connect-src 'self' https://cdn.shopify.com https://cloudflareinsights.com",
+    "font-src 'self' data:",
+    `frame-ancestors ${ancestors}`,
+    "base-uri 'self'",
+    "object-src 'none'",
+    "form-action 'self' https://admin.shopify.com",
+    'upgrade-insecure-requests',
+  ].join('; ') + ';';
 }
 
 function startOAuthRedirect(origin, shop, clientId) {
@@ -126,7 +256,7 @@ function etagMatches(ifNoneMatch, etag) {
   return ifNoneMatch.split(',').some((tag) => clean(tag) === target);
 }
 
-function parseByteRange(header, total) {
+export function parseByteRange(header, total) {
   const m = /^bytes=(.+)$/i.exec(String(header || '').trim());
   if (!m) return 'invalid';
   const spec = m[1].trim();
@@ -159,8 +289,8 @@ async function proxyStaticAsset(request, ctx, cfg) {
     try {
       const hit = await edgeCache.match(cacheKey);
       if (hit) {
-        if (!range || !cfg.acceptRanges) {
-          const is304 = etagMatches(inm, hit.headers.get('etag'));
+        if (!range || !cfg.acceptRanges || range.includes(',')) {
+          const is304 = !range && etagMatches(inm, hit.headers.get('etag'));
           if (is304 || request.method === 'HEAD') {
             hit.body?.cancel?.().catch?.(() => {});
             return new Response(null, { status: is304 ? 304 : 200, headers: hit.headers });
@@ -176,7 +306,7 @@ async function proxyStaticAsset(request, ctx, cfg) {
               'content-range': `bytes */${buf.byteLength}`,
               'cache-control': cfg.cacheControl,
               ...BASE_SEC_HEADERS,
-              ...(cfg.extraHeaders || {}),
+              ...cfg.extraHeaders,
             },
           });
         }
@@ -214,7 +344,7 @@ async function proxyStaticAsset(request, ctx, cfg) {
         ...(cr ? { 'content-range': cr } : {}),
         'cache-control': cfg.cacheControl,
         ...BASE_SEC_HEADERS,
-        ...(cfg.extraHeaders || {}),
+        ...cfg.extraHeaders,
       },
     });
   }
@@ -227,7 +357,7 @@ async function proxyStaticAsset(request, ctx, cfg) {
     'content-type': cfg.contentType,
     'cache-control': cfg.cacheControl,
     ...BASE_SEC_HEADERS,
-    ...(cfg.extraHeaders || {}),
+    ...cfg.extraHeaders,
   });
   if (cfg.acceptRanges) headers.set('accept-ranges', 'bytes');
   if (cfg.contentDisposition) headers.set('content-disposition', cfg.contentDisposition);
@@ -304,19 +434,21 @@ async function resolveAdminSession(request, env) {
 const APP_HTML_MEMO = new Map();
 const HTML_ENC = new TextEncoder();
 
-function renderAppHtmlBytes(clientId, defaultShop = '', managedPricingUrl = buildManagedPricingUrl(defaultShop), appHandle = DEFAULT_APP_HANDLE, includeAppBridge = true, noindex = false) {
+async function renderAppHtmlEntry(clientId, defaultShop = '', managedPricingUrl = buildManagedPricingUrl(defaultShop), appHandle = DEFAULT_APP_HANDLE, includeAppBridge = true, noindex = false) {
   const key = `${clientId}|${defaultShop}|${managedPricingUrl}|${appHandle}|${includeAppBridge ? '1' : '0'}|${noindex ? '1' : '0'}`;
-  let bytes = APP_HTML_MEMO.get(key);
-  if (bytes) {
+  let entry = APP_HTML_MEMO.get(key);
+  if (entry) {
     APP_HTML_MEMO.delete(key);
-    APP_HTML_MEMO.set(key, bytes);
-    return bytes;
+    APP_HTML_MEMO.set(key, entry);
+    return entry;
   }
   const html = renderAppHtml(clientId, defaultShop, managedPricingUrl, appHandle, includeAppBridge, noindex);
-  bytes = HTML_ENC.encode(html);
+  const bytes = HTML_ENC.encode(html);
+  const etag = `W/"${(await sha256Hex(bytes)).slice(0, 16)}"`;
+  entry = { bytes, etag };
   if (APP_HTML_MEMO.size >= 64) APP_HTML_MEMO.delete(APP_HTML_MEMO.keys().next().value);
-  APP_HTML_MEMO.set(key, bytes);
-  return bytes;
+  APP_HTML_MEMO.set(key, entry);
+  return entry;
 }
 
 async function readBoundedBytes(request, maxBytes) {
@@ -354,45 +486,104 @@ async function readBoundedBytes(request, maxBytes) {
   return merged;
 }
 
-export default {
-  async fetch(request, env, ctx) {
-    const url = new URL(request.url);
-    const path = url.pathname.replace(/\/+$/, '') || '/';
-    const clientId = String(env?.SHOPIFY_API_KEY || DEFAULT_CLIENT_ID).trim();
-    const apiVersion = env?.SHOPIFY_API_VERSION || '2026-01';
-    const appHandle = env?.SHOPIFY_APP_HANDLE || DEFAULT_APP_HANDLE;
+async function handleRequest(request, env, ctx) {
+  const url = new URL(request.url);
+  const path = url.pathname.replace(/\/+$/, '') || '/';
+  const clientId = String(env?.SHOPIFY_API_KEY || DEFAULT_CLIENT_ID).trim();
+  const apiVersion = env?.SHOPIFY_API_VERSION || '2026-01';
+  const appHandle = env?.SHOPIFY_APP_HANDLE || DEFAULT_APP_HANDLE;
 
-    const respond = (data, status = 200, extraHeaders = {}) => json(data, status, extraHeaders, request);
+  const respond = (data, status = 200, extraHeaders = {}) => json(data, status, extraHeaders, request);
 
-    if (path === '/robots.txt' && (request.method === 'GET' || request.method === 'HEAD')) {
-      return new Response(request.method === 'HEAD' ? null : ROBOTS_TXT, {
-        headers: {
-          'content-type': 'text/plain; charset=utf-8',
-          'cache-control': 'public, max-age=3600',
-          ...BASE_SEC_HEADERS,
-        },
-      });
-    }
-    if (path === '/sitemap.xml' && (request.method === 'GET' || request.method === 'HEAD')) {
-      return new Response(request.method === 'HEAD' ? null : SITEMAP_XML, {
-        headers: {
-          'content-type': 'application/xml; charset=utf-8',
-          'cache-control': 'public, max-age=3600',
-          ...BASE_SEC_HEADERS,
-        },
-      });
-    }
-    if (path === '/health') {
-      return respond({
-        status: 'ok',
-        app: 'ultrathink-shopify-geo-recall',
-        version: '1.8.4',
-        domain: 'app.eurocompliancestudio.com',
-        secret_configured: Boolean(String(env?.SHOPIFY_API_SECRET || '').trim()),
-        billing_usd: env?.PRO_PRICE_USD || '14.00',
-        rev_share_under_1m: '0%',
-      });
-    }
+  if (request.method === 'OPTIONS') {
+    return new Response(null, {
+      status: 204,
+      headers: {
+        ...BASE_SEC_HEADERS,
+        ...corsHeaders(request),
+        'access-control-allow-methods': 'GET, POST, OPTIONS',
+        'access-control-allow-headers': 'Authorization, Content-Type',
+        'access-control-max-age': '86400',
+      },
+    });
+  }
+
+  if (path === '/robots.txt' && (request.method === 'GET' || request.method === 'HEAD')) {
+    return new Response(request.method === 'HEAD' ? null : ROBOTS_TXT, {
+      headers: {
+        'content-type': 'text/plain; charset=utf-8',
+        'cache-control': 'public, max-age=3600',
+        ...BASE_SEC_HEADERS,
+      },
+    });
+  }
+  if (path === '/sitemap.xml' && (request.method === 'GET' || request.method === 'HEAD')) {
+    return new Response(request.method === 'HEAD' ? null : SITEMAP_XML, {
+      headers: {
+        'content-type': 'application/xml; charset=utf-8',
+        'cache-control': 'public, max-age=3600',
+        ...BASE_SEC_HEADERS,
+      },
+    });
+  }
+  if (path === '/llms.txt' && (request.method === 'GET' || request.method === 'HEAD')) {
+    return new Response(request.method === 'HEAD' ? null : LLMS_TXT, {
+      headers: {
+        'content-type': 'text/markdown; charset=utf-8',
+        'cache-control': 'public, max-age=3600, stale-while-revalidate=86400',
+        ...BASE_SEC_HEADERS,
+      },
+    });
+  }
+  if (path === '/.well-known/ucp' && (request.method === 'GET' || request.method === 'HEAD')) {
+    return new Response(request.method === 'HEAD' ? null : UCP_MANIFEST, {
+      headers: {
+        'content-type': 'application/json; charset=utf-8',
+        'cache-control': 'public, max-age=3600, stale-while-revalidate=86400',
+        ...BASE_SEC_HEADERS,
+        ...corsHeaders(request),
+      },
+    });
+  }
+  if (path === '/.well-known/security.txt' && (request.method === 'GET' || request.method === 'HEAD')) {
+    return new Response(request.method === 'HEAD' ? null : SECURITY_TXT, {
+      headers: {
+        'content-type': 'text/plain; charset=utf-8',
+        'cache-control': 'public, max-age=86400',
+        ...BASE_SEC_HEADERS,
+      },
+    });
+  }
+  if (path === '/favicon.svg' && (request.method === 'GET' || request.method === 'HEAD')) {
+    return new Response(request.method === 'HEAD' ? null : FAVICON_SVG, {
+      headers: {
+        'content-type': 'image/svg+xml; charset=utf-8',
+        'cache-control': 'public, max-age=86400, stale-while-revalidate=604800',
+        ...BASE_SEC_HEADERS,
+      },
+    });
+  }
+  if (path === '/favicon.ico' && (request.method === 'GET' || request.method === 'HEAD')) {
+    return new Response(null, {
+      status: 301,
+      headers: {
+        location: '/favicon.svg',
+        'cache-control': 'public, max-age=86400',
+        ...BASE_SEC_HEADERS,
+      },
+    });
+  }
+  if (path === '/health') {
+    return respond({
+      status: 'ok',
+      app: 'ultrathink-shopify-geo-recall',
+      version: APP_VERSION,
+      domain: 'app.eurocompliancestudio.com',
+      secret_configured: Boolean(String(env?.SHOPIFY_API_SECRET || '').trim()),
+      billing_usd: env?.PRO_PRICE_USD || '14.00',
+      rev_share_under_1m: '0%',
+    });
+  }
     if ((path === '/demo.mp4' || path === '/walkthrough-1.7.mp4') && (request.method === 'GET' || request.method === 'HEAD')) {
       const walkthrough = path === '/walkthrough-1.7.mp4';
       return proxyStaticAsset(request, ctx, {
@@ -436,15 +627,27 @@ export default {
       const managedPricingUrl = buildManagedPricingUrl(shopParam, appHandle);
       const includeAppBridge = path !== '/' || Boolean(shopParam || hasEmbedded || url.searchParams.has('host'));
       const noindex = path !== '/' || url.searchParams.has('shop') || url.searchParams.has('host') || url.searchParams.has('embedded') || url.searchParams.has('id_token');
-      return new Response(renderAppHtmlBytes(clientId, safeDefault, managedPricingUrl, appHandle, includeAppBridge, noindex), {
-        headers: {
-          'content-type': 'text/html; charset=utf-8',
-          'cache-control': 'private, no-store',
-          'content-security-policy': buildEmbeddedCsp(shopParam),
-          ...(noindex ? { 'x-robots-tag': 'noindex, nofollow' } : {}),
-          ...BASE_SEC_HEADERS,
-        },
-      });
+      const hasAuthHeader = Boolean(request.headers.get('authorization'));
+      const hasSessionCookie = Boolean(readCookie(request.headers.get('cookie') || '', SESSION_COOKIE_NAME));
+      const hasShopifyQuery = Boolean(
+        shopParam || hasEmbedded || url.searchParams.has('shop') || url.searchParams.has('host') ||
+        url.searchParams.has('hmac') || url.searchParams.has('code') || url.searchParams.has('session'),
+      );
+      const isPublicRoot = path === '/' && (request.method === 'GET' || request.method === 'HEAD') && !hasShopifyQuery && !hasAuthHeader && !hasSessionCookie;
+      const { bytes, etag } = await renderAppHtmlEntry(clientId, safeDefault, managedPricingUrl, appHandle, includeAppBridge, noindex);
+      const htmlHeaders = {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': isPublicRoot ? PUBLIC_ROOT_CACHE_CONTROL : 'private, no-store',
+        'content-security-policy': buildEmbeddedCsp(shopParam),
+        ...(isPublicRoot ? { etag } : {}),
+        ...(includeAppBridge ? { link: '<https://cdn.shopify.com>; rel=preconnect' } : {}),
+        ...(noindex ? { 'x-robots-tag': 'noindex, nofollow' } : {}),
+        ...BASE_SEC_HEADERS,
+      };
+      if (isPublicRoot && etagMatches(request.headers.get('if-none-match'), etag)) {
+        return new Response(null, { status: 304, headers: htmlHeaders });
+      }
+      return new Response(request.method === 'HEAD' ? null : bytes, { headers: htmlHeaders });
     }
     if (path === '/api/session-check' && request.method === 'GET') {
       const auth = request.headers.get('authorization') || '';
@@ -504,7 +707,11 @@ export default {
             if (session.authMode === 'oauth_cookie' && err?.status === 401) planRevoked = true;
             return null;
           });
-          if (!plan) return respond({ error: 'Could not verify your plan. Try again in Shopify.' }, 503, planRevoked ? { 'set-cookie': CLEAR_SESSION_COOKIE } : {});
+          if (!plan) {
+            return planRevoked
+              ? respond({ error: 'The Admin session ended. Reopen this app in Shopify.' }, 401, { 'set-cookie': CLEAR_SESSION_COOKIE })
+              : respond({ error: 'Could not verify your plan. Try again in Shopify.' }, 503);
+          }
           if (!plan.is_pro) return respond({ error: 'Additional catalog pages require an active Pro plan.' }, 403);
         }
         const res = await scanShopifyStore(shopTarget, { accessToken: session?.accessToken, apiVersion, after }, ctx);
@@ -561,7 +768,7 @@ export default {
       const cookieState = readCookie(request.headers.get('cookie') || '', STATE_COOKIE_NAME);
       const code = url.searchParams.get('code') || '';
       const isRealExchange = Boolean(code) && env?.SHOPIFY_TEST_MODE !== '1';
-      const statesMatch = Boolean(cookieState && reqState) && timingSafeEqualStrings(cookieState, reqState);
+      const statesMatch = Boolean(cookieState && reqState) && (await timingSafeEqualStrings(cookieState, reqState));
       if (isRealExchange ? !statesMatch : Boolean(cookieState || reqState) && !statesMatch) {
         return respond({ error: 'OAuth state mismatch' }, 403, { 'set-cookie': CLEAR_STATE_COOKIE });
       }
@@ -601,6 +808,52 @@ export default {
       }
       return respond({ ok: true, topic: request.headers.get('x-shopify-topic') || 'compliance', pii_stored: false }, 200);
     }
+    if (wantsHtml(request, path)) {
+      return new Response(request.method === 'HEAD' ? null : NOT_FOUND_HTML, {
+        status: 404,
+        headers: {
+          'content-type': 'text/html; charset=utf-8',
+          'cache-control': 'no-store',
+          'x-robots-tag': 'noindex, nofollow',
+          'content-security-policy': buildEmbeddedCsp(''),
+          ...BASE_SEC_HEADERS,
+        },
+      });
+    }
     return respond({ error: 'Not found' }, 404);
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    try {
+      return await handleRequest(request, env, ctx);
+    } catch (err) {
+      let safePath = '/';
+      try { safePath = new URL(request?.url || 'https://app.eurocompliancestudio.com/').pathname; } catch {}
+      console.error(JSON.stringify({
+        ts: new Date().toISOString(),
+        level: 'error',
+        event: 'unhandled_worker_error',
+        app: 'ultrathink-shopify-geo-recall',
+        version: APP_VERSION,
+        method: String(request?.method || 'GET').slice(0, 16),
+        path: safePath.slice(0, 200),
+        error_name: String(err?.name || 'Error').slice(0, 64),
+        message: sanitizeErrorMessage(err),
+      }));
+      if (wantsHtml(request, safePath)) {
+        return new Response(request?.method === 'HEAD' ? null : SERVER_ERROR_HTML, {
+          status: 500,
+          headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'cache-control': 'no-store',
+            'x-robots-tag': 'noindex, nofollow',
+            'content-security-policy': buildEmbeddedCsp(''),
+            ...BASE_SEC_HEADERS,
+          },
+        });
+      }
+      return json({ error: 'Internal server error', code: 'INTERNAL_ERROR' }, 500, {}, request);
+    }
   },
 };

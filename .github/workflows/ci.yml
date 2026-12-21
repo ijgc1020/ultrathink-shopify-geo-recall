@@ -1,0 +1,26 @@
+name: Shift-Left CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run offline unit, recovery, and differential fuzz tests
+        run: npm run test:offline
+      - name: Run full Shopify Worker integration suite
+        run: node test_shopify_app.mjs
+      - name: Verify Cloudflare Worker bundle dry-run & gzip budget
+        run: npx --yes wrangler@4 deploy --dry-run | tee /tmp/wrangler-dry.log && node -e "const fs=require('fs');const s=fs.readFileSync('/tmp/wrangler-dry.log','utf8');const m=s.match(/gzip:\s*([0-9.]+)\s*KiB/i);if(!m)process.exit(1);const g=Number(m[1]);console.log('Gzip KiB:',g);if(g>120)process.exit(1);"

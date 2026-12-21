@@ -14,17 +14,23 @@ export function isValidShopDomain(shop) {
   return typeof shop === 'string' && SHOP_DOMAIN_RE.test(shop);
 }
 
-function timingSafeEqualBytes(a, b) {
-  if (!a || !b || a.length !== b.length) return false;
-  if (a.length === 0) return true;
-  if (typeof crypto.subtle?.timingSafeEqual === 'function') return crypto.subtle.timingSafeEqual(a, b);
+export async function timingSafeEqualBytes(a, b) {
+  if (!(a instanceof Uint8Array) || !(b instanceof Uint8Array)) return false;
+  const [da, db] = await Promise.all([
+    crypto.subtle.digest('SHA-256', a),
+    crypto.subtle.digest('SHA-256', b),
+  ]);
+  const ba = new Uint8Array(da);
+  const bb = new Uint8Array(db);
+  if (typeof crypto.subtle?.timingSafeEqual === 'function') return crypto.subtle.timingSafeEqual(ba, bb);
   let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  for (let i = 0; i < ba.length; i++) diff |= ba[i] ^ bb[i];
   return diff === 0;
 }
 
-export function timingSafeEqualStrings(a, b) {
-  return typeof a === 'string' && typeof b === 'string' && timingSafeEqualBytes(ENC.encode(a), ENC.encode(b));
+export async function timingSafeEqualStrings(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  return timingSafeEqualBytes(ENC.encode(a), ENC.encode(b));
 }
 
 function bytesToHex(bytes) {
@@ -97,7 +103,7 @@ export async function sha256Hex(input) {
 export async function verifyWebhookHmac(rawBody, hmacHeader, secret) {
   if (!secret || !hmacHeader) return false;
   const supplied = base64ToBytes(hmacHeader);
-  return supplied ? timingSafeEqualBytes(await computeHmacSha256(secret, rawBody), supplied) : false;
+  return supplied ? await timingSafeEqualBytes(await computeHmacSha256(secret, rawBody), supplied) : false;
 }
 
 const escOAuthKey = (s) => String(s).replace(/%/g, '%25').replace(/&/g, '%26').replace(/=/g, '%3D');
@@ -115,7 +121,7 @@ export async function verifyOAuthHmac(searchParams, secret) {
   }
   pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
   const message = pairs.map(([k, v]) => `${escOAuthKey(k)}=${escOAuthVal(v)}`).join('&');
-  return timingSafeEqualBytes(await computeHmacSha256(secret, message), supplied);
+  return await timingSafeEqualBytes(await computeHmacSha256(secret, message), supplied);
 }
 
 function parseCleanHttpsUrl(raw) {
@@ -140,7 +146,7 @@ export async function verifySessionTokenJwtDetailed(jwt, apiKey, rawSecret, nowS
   const [hdrB64, payB64, sigB64] = parts;
   const sigBytes = base64UrlToBytes(sigB64);
   if (!sigBytes) return { ok: false, reason: 'bad_sig_encoding' };
-  if (!timingSafeEqualBytes(await computeHmacSha256(secret, `${hdrB64}.${payB64}`), sigBytes)) {
+  if (!(await timingSafeEqualBytes(await computeHmacSha256(secret, `${hdrB64}.${payB64}`), sigBytes))) {
     return { ok: false, reason: 'invalid_signature' };
   }
   try {

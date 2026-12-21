@@ -1,0 +1,15 @@
+title = "Gitleaks configuration for ultrathink-shopify-geo-recall"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allow public Shopify Client ID (non-secret OAuth identifier) and synthetic test fixtures"
+regexes = [
+  '''c0e7a4105741812ff095e69ed281f8ab''',
+]
+paths = [
+  '''test_catalog\.mjs$''',
+  '''test_shopify_app\.mjs$''',
+  '''test_fuzz_shopify\.mjs$''',
+]

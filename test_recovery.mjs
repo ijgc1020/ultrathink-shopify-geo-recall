@@ -35,7 +35,7 @@ test('Admin failure is 503, bound to the signed shop and without fallback', asyn
   const response=await call(scan+'&scope=admin',env,{cookie:'ut_shopify_sess='+encodeURIComponent(sealed)});
   assert.equal(response.status,503);
   assert.equal((await response.json()).code,'ADMIN_CATALOG_UNAVAILABLE');
-  assert.deepEqual(calls,[shop]);
+  assert.deepEqual(calls,[shop,shop]);
 });
 
 test('denial, rate limiting, malformed data, transport errors and partial gateway responses fail closed', async t => {

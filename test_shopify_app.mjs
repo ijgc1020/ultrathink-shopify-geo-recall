@@ -9,6 +9,7 @@ import {
   openTokenCookie,
   readCookie,
   sealTokenCookie,
+  timingSafeEqualBytes,
   timingSafeEqualStrings,
   verifyOAuthHmac,
   verifySessionTokenJwt,
@@ -68,11 +69,12 @@ assert.equal(hResp.headers.get('x-content-type-options'), 'nosniff');
 assert.equal(hResp.headers.get('referrer-policy'), 'strict-origin-when-cross-origin');
 assert.equal(hResp.headers.get('strict-transport-security'), 'max-age=31536000; includeSubDomains');
 assert.equal(hResp.headers.get('permissions-policy'), 'camera=(), microphone=(), geolocation=()');
+assert.equal(hResp.headers.get('x-permitted-cross-domain-policies'), 'none');
 assert.equal(hResp.headers.get('access-control-allow-origin'), null, 'Untrusted/no-Origin API calls must not return wildcard ACAO');
 assert.equal(hResp.headers.get('vary'), 'Origin');
 const h = await hResp.json();
 assert.equal(h.status, 'ok');
-assert.equal(h.version, '1.8.4');
+assert.equal(h.version, '1.8.6');
 assert.equal(h.domain, 'app.eurocompliancestudio.com');
 assert.equal('createProSubscription' in recallGeo, false, 'Dead createProSubscription must be removed');
 
@@ -115,12 +117,25 @@ assert((autoAuth.headers.get('location') || '').startsWith('https://acme.myshopi
 assert.equal(autoAuth.headers.get('cache-control'), 'no-store');
 
 const appResp = await call('/app?shop=acme.myshopify.com&embedded=1');
-assert.equal(
-  appResp.headers.get('content-security-policy'),
-  "frame-ancestors https://acme.myshopify.com https://admin.shopify.com; base-uri 'self'; object-src 'none'; form-action 'self' https://admin.shopify.com; upgrade-insecure-requests;",
-);
+const EXPECTED_CSP_ACME = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline' https://cdn.shopify.com https://static.cloudflareinsights.com",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: https://cdn.shopify.com",
+  "connect-src 'self' https://cdn.shopify.com https://cloudflareinsights.com",
+  "font-src 'self' data:",
+  'frame-ancestors https://acme.myshopify.com https://admin.shopify.com',
+  "base-uri 'self'",
+  "object-src 'none'",
+  "form-action 'self' https://admin.shopify.com",
+  'upgrade-insecure-requests',
+].join('; ') + ';';
+assert.equal(appResp.headers.get('content-security-policy'), EXPECTED_CSP_ACME);
 assert.equal(appResp.headers.get('x-frame-options'), null, 'Embedded HTML must NEVER send X-Frame-Options');
 assert.equal(appResp.headers.get('x-content-type-options'), 'nosniff');
+assert.equal(appResp.headers.get('x-permitted-cross-domain-policies'), 'none');
+assert.equal(appResp.headers.get('link'), '<https://cdn.shopify.com>; rel=preconnect');
+assert.equal(appResp.headers.get('cache-control'), 'private, no-store');
 assert.equal(appResp.headers.get('referrer-policy'), 'strict-origin-when-cross-origin');
 assert.equal(appResp.headers.get('strict-transport-security'), 'max-age=31536000; includeSubDomains');
 assert.equal(appResp.headers.get('permissions-policy'), 'camera=(), microphone=(), geolocation=()');
@@ -326,9 +341,11 @@ assert.equal(isValidShopDomain('acme.myshopify.com'), true);
 assert.equal(isValidShopDomain(' acme.myshopify.com '), false);
 assert.equal(isValidShopDomain('acme.myshopify.com\r\n'), false);
 assert.equal(isValidShopDomain('acme.myshopify.com\nX-Evil: 1'), false);
-assert.equal(timingSafeEqualStrings('abc123', 'abc123'), true);
-assert.equal(timingSafeEqualStrings('abc123', 'abc124'), false);
-assert.equal(timingSafeEqualStrings('abc', 'abcd'), false);
+assert.equal(await timingSafeEqualStrings('abc123', 'abc123'), true);
+assert.equal(await timingSafeEqualStrings('abc123', 'abc124'), false);
+assert.equal(await timingSafeEqualStrings('abc', 'abcd'), false);
+assert.equal(await timingSafeEqualBytes(new Uint8Array([1, 2]), new Uint8Array([1, 2])), true);
+assert.equal(await timingSafeEqualBytes(new Uint8Array([1, 2]), new Uint8Array([1, 2, 3])), false);
 
 assert.equal((await call('/auth?shop=evil.com')).status, 400);
 assert.equal((await call('/auth?shop=acme.myshopify.com%0d%0a')).status, 400);
@@ -336,7 +353,7 @@ assert.equal((await call('/auth?shop=acme.myshopify.com%0d%0aLocation:https://ev
 const crlfAppResp = await call('/app?shop=acme.myshopify.com%0d%0aX-Injected:1&embedded=1');
 assert.equal(
   crlfAppResp.headers.get('content-security-policy'),
-  "frame-ancestors https://admin.shopify.com; base-uri 'self'; object-src 'none'; form-action 'self' https://admin.shopify.com; upgrade-insecure-requests;",
+  EXPECTED_CSP_ACME.replace('frame-ancestors https://acme.myshopify.com https://admin.shopify.com', 'frame-ancestors https://admin.shopify.com'),
 );
 assert.equal(crlfAppResp.headers.get('x-frame-options'), null);
 
@@ -712,4 +729,4 @@ await withMockFetch(
   },
 );
 
-console.log(`PASS Shopify GEO & Recall Shield v1.8.4: CSP+HSTS+CORS+SEO=PASS, AppBridge=PASS, ManagedPricing=PASS, JWT+AESGCM+CSRF=PASS, GDPR=200/401/405/413, GTINMatch=PASS, BillingAuth+SubMocks=PASS, StaticCache=200/304, SitemapCap=25, LiveScan=${scan.products_scanned} products, Recalls=${scan.global_recalls_checked}`);
+console.log(`PASS Shopify GEO & Recall Shield v1.8.6: CSP+HSTS+CORS+SEO=PASS, AppBridge=PASS, ManagedPricing=PASS, JWT+AESGCM+CSRF=PASS, GDPR=200/401/405/413, GTINMatch=PASS, BillingAuth+SubMocks=PASS, StaticCache=200/304, SitemapCap=25, LiveScan=${scan.products_scanned} products, Recalls=${scan.global_recalls_checked}`);

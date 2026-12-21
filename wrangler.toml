@@ -1,8 +1,18 @@
 name = "ultrathink-shopify-geo-recall"
 main = "src/index.js"
-compatibility_date = "2026-01-01"
+compatibility_date = "2026-12-21"
 keep_vars = true
 minify = true
+
+[observability]
+enabled = true
+
+[observability.logs]
+enabled = true
+invocation_logs = true
+
+[observability.traces]
+enabled = true
 
 [vars]
 SHOPIFY_API_KEY = "c0e7a4105741812ff095e69ed281f8ab"
