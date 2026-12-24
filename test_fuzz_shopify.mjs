@@ -3,7 +3,7 @@ import test from 'node:test';
 import worker, { parseByteRange } from './src/index.js';
 import { createRecallMatcher } from './src/recall_matcher.js';
 import { sanitizeStoreDomain } from './src/recall_geo.js';
-import { sealTokenCookie } from './src/shopify_crypto.js';
+import { sealTokenCookie, verifySessionTokenJwtDetailed } from './src/shopify_crypto.js';
 
 function mulberry32(seed) {
   let a = seed >>> 0;
@@ -193,4 +193,45 @@ test('v1.8.6 regressions: OPTIONS preflight, multi-range avoids RAM buffering, r
   }), { SHOPIFY_API_SECRET: secret }, {});
   assert.equal(revokedRes.status, 401);
   assert.match(revokedRes.headers.get('set-cookie') || '', /Max-Age=0/);
+
+  // Cross-origin cookie CSRF on POST /api/billing/subscribe must be rejected with 403
+  const csrfRes = await worker.fetch(new Request('https://app.eurocompliancestudio.com/api/billing/subscribe', {
+    method: 'POST',
+    headers: {
+      origin: 'https://evil.example.net',
+      cookie: `ut_shopify_sess=${encodeURIComponent(sealed)}`,
+    },
+  }), { SHOPIFY_API_SECRET: secret }, {});
+  assert.equal(csrfRes.status, 403);
+
+  const fetchSiteRes = await worker.fetch(new Request('https://app.eurocompliancestudio.com/api/billing/subscribe', {
+    method: 'POST',
+    headers: {
+      'sec-fetch-site': 'cross-site',
+      cookie: `ut_shopify_sess=${encodeURIComponent(sealed)}`,
+    },
+  }), { SHOPIFY_API_SECRET: secret }, {});
+  assert.equal(fetchSiteRes.status, 403);
+
+  // Session token JWT must reject non-exact iss paths, query strings, and fragments
+  const b64u = (obj) => Buffer.from(JSON.stringify(obj)).toString('base64url');
+  const hmacKey = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const signJwt = async (payload) => {
+    const body = `${b64u({ alg: 'HS256', typ: 'JWT' })}.${b64u(payload)}`;
+    const sig = Buffer.from(await crypto.subtle.sign('HMAC', hmacKey, new TextEncoder().encode(body))).toString('base64url');
+    return `${body}.${sig}`;
+  };
+  const basePayload = { aud: 'cid-1', dest: 'https://acme.myshopify.com', sub: '1', nbf: nowSec - 10, iat: nowSec - 10, exp: nowSec + 300 };
+  for (const badIss of [
+    'https://acme.myshopify.com/admin/extra',
+    'https://acme.myshopify.com/admin?x=1',
+    'https://acme.myshopify.com/admin#frag',
+    'https://acme.myshopify.com/',
+  ]) {
+    const out = await verifySessionTokenJwtDetailed(await signJwt({ ...basePayload, iss: badIss }), 'cid-1', secret);
+    assert.equal(out.ok, false, `must reject iss=${badIss}`);
+  }
+  const okJwt = await verifySessionTokenJwtDetailed(await signJwt({ ...basePayload, iss: 'https://acme.myshopify.com/admin' }), 'cid-1', secret);
+  assert.equal(okJwt.ok, true);
+  assert.equal(okJwt.shop, 'acme.myshopify.com');
 });

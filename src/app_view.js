@@ -101,11 +101,12 @@ const csvPanel = `
 
 export function renderAppHtml(clientId, defaultShop, pricingUrl, appHandle, includeAppBridge = true, noindex = false) {
   const safeAppHandle = String(appHandle || DEFAULT_APP_HANDLE).trim().replace(/[^a-z0-9-]/gi, '') || DEFAULT_APP_HANDLE;
-  const safeClientId = String(clientId || '').replace(/"/g, '&quot;');
-  const safeDefaultShop = String(defaultShop || '').replace(/"/g, '&quot;');
-  const safePricingHref = pricingUrl.replace(/"/g, '&quot;');
+  const escAttr = (v) => String(v || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const safeClientId = escAttr(clientId);
+  const safeDefaultShop = escAttr(defaultShop);
+  const safePricingHref = escAttr(pricingUrl);
   const listingUrl = `https://apps.shopify.com/${safeAppHandle}`;
-  const safeListingHref = listingUrl.replace(/"/g, '&quot;');
+  const safeListingHref = escAttr(listingUrl);
   const isPublicStandalone = !includeAppBridge;
   const heroInstallCta = isPublicStandalone
     ? `\n        <div class="row hero-actions" id="heroInstallCta"><a id="installHeroBtn" class="btn primary" href="${safeListingHref}" target="_blank" rel="noopener noreferrer">${uiIcon('shield')}Install Free on Shopify App Store ${uiIcon('external','ico-xs')}</a><a class="btn" href="#scanForm">${uiIcon('scan')}Free public catalog scan</a></div>`

@@ -168,7 +168,8 @@ export async function verifySessionTokenJwtDetailed(jwt, apiKey, rawSecret, nowS
       return { ok: false, reason: 'invalid_dest' };
     }
     const issUrl = parseCleanHttpsUrl(payload.iss);
-    if (!issUrl || issUrl.hostname.toLowerCase() !== destUrl.hostname.toLowerCase()) {
+    if (!issUrl || issUrl.hostname.toLowerCase() !== destUrl.hostname.toLowerCase()
+        || issUrl.pathname !== '/admin' || issUrl.search || issUrl.hash) {
       return { ok: false, reason: 'invalid_iss' };
     }
     return { ok: true, shop: destUrl.hostname.toLowerCase(), sub: String(payload.sub || ''), iss: String(payload.iss), dest: destUrl.origin };
@@ -202,7 +203,7 @@ export async function openTokenCookie(value, secret, nowSec = Math.floor(Date.no
   try {
     const plain = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, await deriveAesKey(secret), cipher);
     const data = JSON.parse(DEC.decode(plain));
-    return data?.shop && isValidShopDomain(data.shop) && typeof data.exp === 'number' && data.exp > nowSec ? data : null;
+    return data?.shop && isValidShopDomain(data.shop) && typeof data.exp === 'number' && Number.isFinite(data.exp) && data.exp > nowSec ? data : null;
   } catch {
     return null;
   }

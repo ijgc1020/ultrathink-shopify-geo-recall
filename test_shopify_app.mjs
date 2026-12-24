@@ -74,7 +74,7 @@ assert.equal(hResp.headers.get('access-control-allow-origin'), null, 'Untrusted/
 assert.equal(hResp.headers.get('vary'), 'Origin');
 const h = await hResp.json();
 assert.equal(h.status, 'ok');
-assert.equal(h.version, '1.8.6');
+assert.equal(h.version, '1.8.7');
 assert.equal(h.domain, 'app.eurocompliancestudio.com');
 assert.equal('createProSubscription' in recallGeo, false, 'Dead createProSubscription must be removed');
 
@@ -729,4 +729,4 @@ await withMockFetch(
   },
 );
 
-console.log(`PASS Shopify GEO & Recall Shield v1.8.6: CSP+HSTS+CORS+SEO=PASS, AppBridge=PASS, ManagedPricing=PASS, JWT+AESGCM+CSRF=PASS, GDPR=200/401/405/413, GTINMatch=PASS, BillingAuth+SubMocks=PASS, StaticCache=200/304, SitemapCap=25, LiveScan=${scan.products_scanned} products, Recalls=${scan.global_recalls_checked}`);
+console.log(`PASS Shopify GEO & Recall Shield v1.8.7: CSP+HSTS+CORS+SEO=PASS, AppBridge=PASS, ManagedPricing=PASS, JWT+AESGCM+CSRF=PASS, GDPR=200/401/405/413, GTINMatch=PASS, BillingAuth+SubMocks=PASS, StaticCache=200/304, SitemapCap=25, LiveScan=${scan.products_scanned} products, Recalls=${scan.global_recalls_checked}`);

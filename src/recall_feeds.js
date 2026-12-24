@@ -49,6 +49,43 @@ async function fetchFeedWithRetry(url) {
   return null;
 }
 
+const MAX_FEED_BYTES = 2 * 1024 * 1024;
+const FEED_DEC = new TextDecoder();
+
+async function readBoundedFeedJson(response, maxBytes = MAX_FEED_BYTES) {
+  const cl = Number(response.headers?.get?.('content-length') || 0);
+  if (Number.isFinite(cl) && cl > maxBytes) {
+    response.body?.cancel?.().catch?.(() => {});
+    throw new Error('Recall feed exceeds byte cap');
+  }
+  if (!response.body || typeof response.body.getReader !== 'function') {
+    const txt = await response.text();
+    if (txt.length > maxBytes) throw new Error('Recall feed exceeds byte cap');
+    return JSON.parse(txt);
+  }
+  const reader = response.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error('Recall feed exceeds byte cap');
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock?.();
+  }
+  const merged = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) { merged.set(c, off); off += c.byteLength; }
+  return JSON.parse(FEED_DEC.decode(merged));
+}
+
 function invalidRow(value) {
   return !value || typeof value !== 'object' || Array.isArray(value) || value.partial || value.error ||
     (value.errors && (!Array.isArray(value.errors) || value.errors.length));
@@ -72,7 +109,7 @@ function parseFrench(data) {
 function parseAmerican(data, now, limit) {
   // The API can return HTTP 200 with a single error message masquerading as a recall.
   if (!Array.isArray(data) || data.some(record => invalidRow(record) ||
-      (!record.RecallNumber && record.RecallID === 0) || /^\s*error retrieving recalls?\b/i.test(record.Title) ||
+      (!record.RecallNumber && (record.RecallID === 0 || record.RecallID === '0')) || /^\s*error retrieving recalls?\b/i.test(record.Title) ||
       ![record.ProductUPCs, record.Products, record.Manufacturers].some(Array.isArray) ||
       [record.ProductUPCs, record.Products, record.Manufacturers].some(field => field != null && !Array.isArray(field)))) {
     throw new Error('Unexpected CPSC format');
@@ -194,7 +231,7 @@ async function readFeed(feed, ctx) {
       response?.body?.cancel?.().catch?.(() => {});
       return fallbackOrEmpty();
     }
-    const rows = feed.parse(await response.json(), now, feed.limit);
+    const rows = feed.parse(await readBoundedFeedJson(response), now, feed.limit);
     snapshot.rows = rows.filter((record) => record.gtins.length || matcher.usableBrand(record.brand)).slice(0, feed.limit);
     snapshot.available = true;
   } catch {

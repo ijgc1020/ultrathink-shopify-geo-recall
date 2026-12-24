@@ -246,7 +246,7 @@ function renderCoverage(d, alerts){
   if(d.products_with_barcodes === 0) hints.push('No product barcodes were available for comparison.');
   else if(reviewed && feeds.length && !feeds.some((feed) => feed.with_barcodes)) hints.push('Only brand comparisons were possible. Sampled notices contained no usable barcodes.');
   const sourceRows = feeds.map((feed) => [
-    feed.name, feed.available ? feed.notices : 'Unavailable', feed.available ? feed.with_barcodes : '—',
+    feed.name + (feed.stale ? ' (cached fallback)' : ''), feed.available ? feed.notices : 'Unavailable', feed.available ? feed.with_barcodes : '—',
     feed.fetched_at ? new Date(feed.fetched_at).toLocaleString() : 'Sample',
   ]);
   return note(title,hints.join(' '), alerts.length || missing.length || !reviewed || !d.products_with_barcodes ? 'caution' : '')
@@ -299,7 +299,7 @@ function publicRecovery(){
     '<button type="button" class="btn btn-sm" onclick="openLocalCsv()">Check a local CSV</button>' :
     '<a class="btn btn-sm" href="/#csvReview" target="_blank" rel="noopener noreferrer">Open local CSV review</a>';
   return '<div class="row recovery">' + local
-    + '<a class="btn primary btn-sm" href="' + SHOPIFY_APP_URL + '" target="_blank" rel="noopener noreferrer">Install Free on Shopify App Store ' + ico('external','ico-xs') + '</a>'
+    + '<a class="btn primary btn-sm" href="' + esc(SHOPIFY_APP_URL) + '" target="_blank" rel="noopener noreferrer">Install Free on Shopify App Store ' + ico('external','ico-xs') + '</a>'
     + '<button class="link" type="button" onclick="showSample()">See sample report</button></div>';
 }
 function renderInstallPrompt(d){
@@ -312,7 +312,7 @@ function renderInstallPrompt(d){
     + '<strong>' + ico('shield','ico-xs') + 'Install free on your Shopify store</strong>'
     + '<p>Install free on your Shopify store to auto-audit all SKUs &amp; download your <code>/llms.txt</code>.</p></div>'
     + '<div class="row">'
-    + '<a class="btn primary btn-sm" href="' + SHOPIFY_APP_URL + '" target="_blank" rel="noopener noreferrer">Install Free on Shopify App Store ' + ico('external','ico-xs') + '</a>'
+    + '<a class="btn primary btn-sm" href="' + esc(SHOPIFY_APP_URL) + '" target="_blank" rel="noopener noreferrer">Install Free on Shopify App Store ' + ico('external','ico-xs') + '</a>'
     + direct + '</div></div>';
 }
 function renderReport(d){

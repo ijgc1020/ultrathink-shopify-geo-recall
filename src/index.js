@@ -497,7 +497,7 @@ async function handleRequest(request, env, ctx) {
   const url = new URL(request.url);
   const path = url.pathname.replace(/\/+$/, '') || '/';
   const clientId = String(env?.SHOPIFY_API_KEY || DEFAULT_CLIENT_ID).trim();
-  const apiVersion = env?.SHOPIFY_API_VERSION || '2026-01';
+  const apiVersion = env?.SHOPIFY_API_VERSION || '2026-10';
   const appHandle = env?.SHOPIFY_APP_HANDLE || DEFAULT_APP_HANDLE;
 
   const respond = (data, status = 200, extraHeaders = {}) => json(data, status, extraHeaders, request);
@@ -748,6 +748,11 @@ async function handleRequest(request, env, ctx) {
         const verified = await verifySessionTokenJwt(auth.slice(7).trim(), clientId, secret);
         if (verified?.shop) shop = verified.shop;
       } else {
+        const reqOrigin = request.headers.get('origin');
+        const fetchSite = (request.headers.get('sec-fetch-site') || '').trim().toLowerCase();
+        if ((reqOrigin && !ALLOWED_CORS_ORIGINS.has(reqOrigin)) || fetchSite === 'cross-site') {
+          return respond({ error: 'Cross-origin cookie request rejected' }, 403);
+        }
         const sealed = readCookie(request.headers.get('cookie') || '', SESSION_COOKIE_NAME);
         const opened = sealed && secret ? await openTokenCookie(sealed, secret) : null;
         if (opened?.shop) shop = opened.shop;
