@@ -36,6 +36,8 @@ const SESSION_TTL_SEC = 3600;
 const TOKEN_EXCHANGE_TTL_MS = 50_000;
 const MAX_TOKEN_CACHE = 64;
 const MAX_WEBHOOK_BYTES = 262_144;
+const MAX_VIDEO_CACHE_BYTES = 2 * 1024 * 1024;
+const OAUTH_TS_WINDOW_SEC = 300;
 const PUBLIC_ROOT_CACHE_CONTROL = 'public, max-age=300, s-maxage=3600, stale-while-revalidate=86400, stale-if-error=86400';
 const CLEAR_STATE_COOKIE = `${STATE_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`;
 const CLEAR_SESSION_COOKIE = `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=None; Max-Age=0`;
@@ -286,6 +288,28 @@ async function proxyStaticAsset(request, ctx, cfg) {
   const edgeCache = typeof caches !== 'undefined' && caches?.default ? caches.default : null;
   const cacheKey = edgeCache ? new Request(cfg.cacheUrl, { method: 'GET' }) : null;
 
+  const build416 = (total) => new Response(null, {
+    status: 416,
+    headers: {
+      'content-range': `bytes */${total}`,
+      'cache-control': cfg.cacheControl,
+      ...BASE_SEC_HEADERS,
+      ...cfg.extraHeaders,
+    },
+  });
+
+  const buildCached206 = (buf, baseHeaders) => {
+    const parsed = parseByteRange(range, buf.byteLength);
+    if (parsed === 'invalid') return build416(buf.byteLength);
+    if (parsed === 'multi') return null;
+    const slice = buf.subarray(parsed.start, parsed.end + 1);
+    const rHeaders = new Headers(baseHeaders);
+    rHeaders.set('accept-ranges', 'bytes');
+    rHeaders.set('content-range', `bytes ${parsed.start}-${parsed.end}/${buf.byteLength}`);
+    rHeaders.set('content-length', String(slice.byteLength));
+    return new Response(request.method === 'HEAD' ? null : slice, { status: 206, headers: rHeaders });
+  };
+
   if (edgeCache && cacheKey) {
     try {
       const hit = await edgeCache.match(cacheKey);
@@ -303,44 +327,79 @@ async function proxyStaticAsset(request, ctx, cfg) {
           hit.body?.cancel?.().catch?.(() => {});
         } else {
           const buf = new Uint8Array(await hit.arrayBuffer());
-          const parsed = parseByteRange(range, buf.byteLength);
-          if (parsed === 'invalid') {
-            return new Response(null, {
-              status: 416,
-              headers: {
-                'content-range': `bytes */${buf.byteLength}`,
-                'cache-control': cfg.cacheControl,
-                ...BASE_SEC_HEADERS,
-                ...cfg.extraHeaders,
-              },
-            });
-          }
-          if (parsed !== 'multi') {
-            const slice = buf.subarray(parsed.start, parsed.end + 1);
-            const rHeaders = new Headers(hit.headers);
-            rHeaders.set('content-range', `bytes ${parsed.start}-${parsed.end}/${buf.byteLength}`);
-            rHeaders.set('content-length', String(slice.byteLength));
-            return new Response(request.method === 'HEAD' ? null : slice, { status: 206, headers: rHeaders });
-          }
+          const sliced = buildCached206(buf, hit.headers);
+          if (sliced) return sliced;
         }
       }
     } catch {}
   }
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 12000);
+  const fetchUpstream = async (forwardRange) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
+    try {
+      return await fetch(cfg.sourceUrl, {
+        method: request.method,
+        headers: forwardRange && cfg.acceptRanges && range ? { range } : {},
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const warmColdRange = Boolean(
+    edgeCache && cacheKey && cfg.acceptRanges && cfg.maxCacheBytes &&
+    request.method === 'GET' && range && !range.includes(','),
+  );
+
   let upstream;
   try {
-    upstream = await fetch(cfg.sourceUrl, {
-      method: request.method,
-      headers: cfg.acceptRanges && range ? { range } : {},
-      signal: controller.signal,
-    });
+    upstream = await fetchUpstream(!warmColdRange);
   } catch {
     return json({ error: cfg.errorMessage }, cfg.fallbackStatus, cfg.extraHeaders || {}, request);
-  } finally {
-    clearTimeout(timer);
   }
+
+  if (warmColdRange && upstream.status === 200) {
+    const cl = Number(upstream.headers.get('content-length') || 0);
+    let buf = null;
+    if (Number.isFinite(cl) && cl > cfg.maxCacheBytes) {
+      upstream.body?.cancel?.().catch?.(() => {});
+    } else {
+      try {
+        buf = await readBoundedBytes(upstream, cfg.maxCacheBytes);
+      } catch {
+        return json({ error: cfg.errorMessage }, cfg.fallbackStatus, cfg.extraHeaders || {}, request);
+      }
+    }
+    if (buf !== null) {
+      const cacheHeaders = new Headers({
+        'content-type': cfg.contentType,
+        'cache-control': cfg.cacheControl,
+        'accept-ranges': 'bytes',
+        'content-length': String(buf.byteLength),
+        ...BASE_SEC_HEADERS,
+        ...cfg.extraHeaders,
+      });
+      if (cfg.contentDisposition) cacheHeaders.set('content-disposition', cfg.contentDisposition);
+      const etag = upstream.headers.get('etag');
+      if (etag) cacheHeaders.set('etag', etag);
+      const putPromise = Promise.resolve()
+        .then(() => edgeCache.put(cacheKey, new Response(buf, { status: 200, headers: cacheHeaders })))
+        .catch(() => {});
+      if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(putPromise);
+      else await putPromise;
+      const sliced = buildCached206(buf, cacheHeaders);
+      if (sliced) return sliced;
+    }
+    // Upstream exceeded maxCacheBytes: fall back to direct Range passthrough
+    try {
+      upstream = await fetchUpstream(true);
+    } catch {
+      return json({ error: cfg.errorMessage }, cfg.fallbackStatus, cfg.extraHeaders || {}, request);
+    }
+  }
+
   if (upstream.status === 416) {
     upstream.body?.cancel?.().catch?.(() => {});
     const cr = upstream.headers.get('content-range');
@@ -516,7 +575,10 @@ async function handleRequest(request, env, ctx) {
     });
   }
 
-  if (path === '/robots.txt' && (request.method === 'GET' || request.method === 'HEAD')) {
+  const methodNotAllowed = (allow) => respond({ error: 'Method Not Allowed' }, 405, { allow });
+
+  if (path === '/robots.txt') {
+    if (request.method !== 'GET' && request.method !== 'HEAD') return methodNotAllowed('GET, HEAD');
     return new Response(request.method === 'HEAD' ? null : ROBOTS_TXT, {
       headers: {
         'content-type': 'text/plain; charset=utf-8',
@@ -526,7 +588,8 @@ async function handleRequest(request, env, ctx) {
       },
     });
   }
-  if (path === '/sitemap.xml' && (request.method === 'GET' || request.method === 'HEAD')) {
+  if (path === '/sitemap.xml') {
+    if (request.method !== 'GET' && request.method !== 'HEAD') return methodNotAllowed('GET, HEAD');
     return new Response(request.method === 'HEAD' ? null : SITEMAP_XML, {
       headers: {
         'content-type': 'application/xml; charset=utf-8',
@@ -536,7 +599,8 @@ async function handleRequest(request, env, ctx) {
       },
     });
   }
-  if (path === '/llms.txt' && (request.method === 'GET' || request.method === 'HEAD')) {
+  if (path === '/llms.txt') {
+    if (request.method !== 'GET' && request.method !== 'HEAD') return methodNotAllowed('GET, HEAD');
     return new Response(request.method === 'HEAD' ? null : LLMS_TXT, {
       headers: {
         'content-type': 'text/markdown; charset=utf-8',
@@ -546,7 +610,8 @@ async function handleRequest(request, env, ctx) {
       },
     });
   }
-  if (path === '/.well-known/ucp' && (request.method === 'GET' || request.method === 'HEAD')) {
+  if (path === '/.well-known/ucp') {
+    if (request.method !== 'GET' && request.method !== 'HEAD') return methodNotAllowed('GET, HEAD');
     return new Response(request.method === 'HEAD' ? null : UCP_MANIFEST, {
       headers: {
         'content-type': 'application/json; charset=utf-8',
@@ -557,7 +622,8 @@ async function handleRequest(request, env, ctx) {
       },
     });
   }
-  if (path === '/.well-known/security.txt' && (request.method === 'GET' || request.method === 'HEAD')) {
+  if (path === '/.well-known/security.txt') {
+    if (request.method !== 'GET' && request.method !== 'HEAD') return methodNotAllowed('GET, HEAD');
     return new Response(request.method === 'HEAD' ? null : SECURITY_TXT, {
       headers: {
         'content-type': 'text/plain; charset=utf-8',
@@ -567,7 +633,8 @@ async function handleRequest(request, env, ctx) {
       },
     });
   }
-  if (path === '/favicon.svg' && (request.method === 'GET' || request.method === 'HEAD')) {
+  if (path === '/favicon.svg') {
+    if (request.method !== 'GET' && request.method !== 'HEAD') return methodNotAllowed('GET, HEAD');
     return new Response(request.method === 'HEAD' ? null : FAVICON_SVG, {
       headers: {
         'content-type': 'image/svg+xml; charset=utf-8',
@@ -577,7 +644,8 @@ async function handleRequest(request, env, ctx) {
       },
     });
   }
-  if (path === '/favicon.ico' && (request.method === 'GET' || request.method === 'HEAD')) {
+  if (path === '/favicon.ico') {
+    if (request.method !== 'GET' && request.method !== 'HEAD') return methodNotAllowed('GET, HEAD');
     return new Response(null, {
       status: 301,
       headers: {
@@ -588,6 +656,19 @@ async function handleRequest(request, env, ctx) {
     });
   }
   if (path === '/health') {
+    if (request.method !== 'GET' && request.method !== 'HEAD') return methodNotAllowed('GET, HEAD');
+    if (request.method === 'HEAD') {
+      return new Response(null, {
+        status: 200,
+        headers: {
+          'content-type': 'application/json; charset=utf-8',
+          'cache-control': 'no-store',
+          'cross-origin-opener-policy': 'same-origin',
+          ...BASE_SEC_HEADERS,
+          ...corsHeaders(request),
+        },
+      });
+    }
     return respond({
       status: 'ok',
       app: 'ultrathink-shopify-geo-recall',
@@ -598,7 +679,8 @@ async function handleRequest(request, env, ctx) {
       rev_share_under_1m: '0%',
     });
   }
-    if ((path === '/demo.mp4' || path === '/walkthrough-1.7.mp4') && (request.method === 'GET' || request.method === 'HEAD')) {
+    if (path === '/demo.mp4' || path === '/walkthrough-1.7.mp4') {
+      if (request.method !== 'GET' && request.method !== 'HEAD') return methodNotAllowed('GET, HEAD');
       const walkthrough = path === '/walkthrough-1.7.mp4';
       return proxyStaticAsset(request, ctx, {
         cacheUrl: url.origin + path,
@@ -606,12 +688,14 @@ async function handleRequest(request, env, ctx) {
         contentType: 'video/mp4',
         cacheControl: 'public, max-age=86400, stale-while-revalidate=86400',
         acceptRanges: true,
+        maxCacheBytes: MAX_VIDEO_CACHE_BYTES,
         contentDisposition: walkthrough ? 'inline; filename="GEO-Recall-Shield-1.7.0.mp4"' : 'inline; filename="ultrathink-shopify-demo.mp4"',
         fallbackStatus: 502,
         errorMessage: 'Demo video unavailable',
       });
     }
-    if (path === '/proof-billing.png' && (request.method === 'GET' || request.method === 'HEAD')) {
+    if (path === '/proof-billing.png') {
+      if (request.method !== 'GET' && request.method !== 'HEAD') return methodNotAllowed('GET, HEAD');
       return proxyStaticAsset(request, ctx, {
         cacheUrl: `${url.origin}/proof-billing.png`,
         sourceUrl: `${PROOF_RAW_BASE}billing_fix_proof.png`,
@@ -625,17 +709,23 @@ async function handleRequest(request, env, ctx) {
       });
     }
     if (path === '/' || path === '/app' || (path.startsWith('/app/') && !path.startsWith('/app/webhooks/'))) {
+      if (request.method !== 'GET' && request.method !== 'HEAD') return methodNotAllowed('GET, HEAD');
       const shopParam = normalizeShopParam(url.searchParams.get('shop'));
       const hasEmbedded = url.searchParams.get('embedded') === '1' || url.searchParams.has('id_token');
-      // Shopify Automated Check: top-level install with valid shop + hmac (non-embedded, no valid fresh session for this shop) immediately starts OAuth
+      // Shopify Automated Check: top-level install with valid shop + cryptographically verified fresh hmac (non-embedded, no valid fresh session for this shop) immediately starts OAuth
       if (isValidShopDomain(shopParam) && url.searchParams.has('hmac') && !hasEmbedded) {
         const secret = String(env?.SHOPIFY_API_SECRET || '').trim();
-        const sealedCookie = readCookie(request.headers.get('cookie') || '', SESSION_COOKIE_NAME);
-        const opened = sealedCookie && secret ? await openTokenCookie(sealedCookie, secret) : null;
         const rawTs = url.searchParams.get('timestamp');
-        const reqTs = rawTs ? Number(rawTs) : 0;
-        const freshTs = !rawTs || (Number.isFinite(reqTs) && Number.isFinite(opened?.iat) && reqTs <= opened.iat + 5);
-        if (opened?.shop !== shopParam || !freshTs) return startOAuthRedirect(url.origin, shopParam, clientId);
+        const reqTs = rawTs !== null ? Number(rawTs) : NaN;
+        const nowSec = Math.floor(Date.now() / 1000);
+        const validTs = rawTs !== null && /^\d+$/.test(rawTs) && Number.isSafeInteger(reqTs) && Math.abs(nowSec - reqTs) <= OAUTH_TS_WINDOW_SEC;
+        const validHmac = Boolean(secret && validTs) && (await verifyOAuthHmac(url.searchParams, secret));
+        if (validHmac) {
+          const sealedCookie = readCookie(request.headers.get('cookie') || '', SESSION_COOKIE_NAME);
+          const opened = sealedCookie ? await openTokenCookie(sealedCookie, secret) : null;
+          const freshSession = opened?.shop === shopParam && Number.isFinite(opened?.iat) && reqTs <= opened.iat + 5;
+          if (!freshSession) return startOAuthRedirect(url.origin, shopParam, clientId);
+        }
       }
       const safeDefault = /^[a-z0-9.-]+$/i.test(shopParam) ? shopParam : '';
       const managedPricingUrl = buildManagedPricingUrl(shopParam, appHandle);
@@ -653,7 +743,7 @@ async function handleRequest(request, env, ctx) {
         'content-type': 'text/html; charset=utf-8',
         'cache-control': isPublicRoot ? PUBLIC_ROOT_CACHE_CONTROL : 'private, no-store',
         'content-security-policy': buildEmbeddedCsp(shopParam),
-        ...(isPublicRoot ? { etag } : {}),
+        ...(isPublicRoot ? { etag, vary: 'Cookie, Authorization' } : {}),
         ...(includeAppBridge ? { link: '<https://cdn.shopify.com>; rel=preconnect' } : {}),
         ...(noindex ? { 'x-robots-tag': 'noindex, nofollow' } : {}),
         ...BASE_SEC_HEADERS,
@@ -663,14 +753,16 @@ async function handleRequest(request, env, ctx) {
       }
       return new Response(request.method === 'HEAD' ? null : bytes, { headers: htmlHeaders });
     }
-    if (path === '/api/session-check' && request.method === 'GET') {
+    if (path === '/api/session-check') {
+      if (request.method !== 'GET') return methodNotAllowed('GET');
       const auth = request.headers.get('authorization') || '';
       if (!auth.toLowerCase().startsWith('bearer ')) return respond({ error: 'Missing Bearer session token', reason: 'missing_bearer' }, 401);
       const res = await verifySessionTokenJwtDetailed(auth.slice(7).trim(), clientId, env?.SHOPIFY_API_SECRET || '');
       if (!res.ok) return respond({ error: 'Invalid session token', reason: res.reason }, 401);
       return respond({ ok: true, shop: res.shop, auth: 'app_bridge_jwt', managed_pricing_url: buildManagedPricingUrl(res.shop, appHandle) }, 200);
     }
-    if (path === '/api/billing/status' && request.method === 'GET') {
+    if (path === '/api/billing/status') {
+      if (request.method !== 'GET') return methodNotAllowed('GET');
       const shopParam = normalizeShopParam(url.searchParams.get('shop'));
       const session = await resolveAdminSession(request, env);
       const shop = session?.shop || (isValidShopDomain(shopParam) ? shopParam : '');
@@ -696,13 +788,15 @@ async function handleRequest(request, env, ctx) {
       }
       return respond(base);
     }
-    if (path === '/api/recall-snapshot' && request.method === 'GET') {
+    if (path === '/api/recall-snapshot') {
+      if (request.method !== 'GET') return methodNotAllowed('GET');
       const snapshot = await recallSnapshot(ctx);
       return snapshot.records.length ? respond(snapshot) : respond({
         code: 'RECALL_SOURCES_UNAVAILABLE', error: 'No usable recall notices are available. Try again later.',
       }, 503);
     }
-    if (path === '/api/scan' && request.method === 'GET') {
+    if (path === '/api/scan') {
+      if (request.method !== 'GET') return methodNotAllowed('GET');
       let session = null;
       try {
         session = await resolveAdminSession(request, env);
@@ -730,7 +824,15 @@ async function handleRequest(request, env, ctx) {
               ? respond({ error: 'The Admin session ended. Reopen this app in Shopify.' }, 401, planRevoked ? { 'set-cookie': CLEAR_SESSION_COOKIE } : {})
               : respond({ error: 'Could not verify your plan. Try again in Shopify.' }, 503);
           }
-          if (!plan.is_pro) return respond({ error: 'Additional catalog pages require an active Pro plan.' }, 403);
+          if (!plan.is_pro) {
+            return respond({
+              error: 'Additional catalog pages require an active Pro plan.',
+              code: 'PRO_PLAN_REQUIRED',
+              upgrade_url: buildManagedPricingUrl(session.shop, appHandle),
+            }, 402);
+          }
+          const res = await scanShopifyStore(shopTarget, { accessToken: session.accessToken, apiVersion, after }, ctx);
+          return respond(res, res.catalog_status === 'unavailable' ? 503 : 200);
         }
         const res = await scanShopifyStore(shopTarget, { accessToken: session?.accessToken, apiVersion, after }, ctx);
         return respond(res, res.catalog_status === 'unavailable' ? 503 : 200);
@@ -744,10 +846,12 @@ async function handleRequest(request, env, ctx) {
         return respond({ error: err.message }, 400, extra);
       }
     }
-    if (path === '/api/billing-preview' && request.method === 'GET') {
+    if (path === '/api/billing-preview') {
+      if (request.method !== 'GET') return methodNotAllowed('GET');
       return respond(buildBillingMutation(`${url.origin}/app`, env?.PRO_PRICE_USD || '14.00', env?.TRIAL_DAYS || 7), 200);
     }
-    if (path === '/api/billing/subscribe' && request.method === 'POST') {
+    if (path === '/api/billing/subscribe') {
+      if (request.method !== 'POST') return methodNotAllowed('POST');
       const secret = String(env?.SHOPIFY_API_SECRET || '').trim();
       const auth = request.headers.get('authorization') || '';
       let shop = '';
@@ -775,13 +879,15 @@ async function handleRequest(request, env, ctx) {
         managed_pricing_url: managedPricingUrl,
       }, 200);
     }
-    if (path === '/auth' && request.method === 'GET') {
+    if (path === '/auth') {
+      if (request.method !== 'GET') return methodNotAllowed('GET');
       const shop = normalizeShopParam(url.searchParams.get('shop'));
       if (!isValidShopDomain(shop)) return respond({ error: 'Invalid .myshopify.com shop domain' }, 400);
       if (!clientId) return respond({ error: 'SHOPIFY_API_KEY not configured' }, 503);
       return startOAuthRedirect(url.origin, shop, clientId);
     }
-    if (path === '/auth/callback' && request.method === 'GET') {
+    if (path === '/auth/callback') {
+      if (request.method !== 'GET') return methodNotAllowed('GET');
       const shop = normalizeShopParam(url.searchParams.get('shop'));
       if (!isValidShopDomain(shop)) return respond({ error: 'Invalid shop domain' }, 400);
       const secret = String(env?.SHOPIFY_API_SECRET || '').trim();

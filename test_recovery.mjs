@@ -359,6 +359,7 @@ test('public landing page exposes Shopify App Store install CTAs and safe un-ins
   assert.match(customOut, /id="scanInstallCta"/);
   assert.match(customOut, /Install free on your Shopify store to auto-audit all SKUs/);
   assert.match(customOut, /href="https:\/\/apps\.shopify\.com\/ultrathink-geo-recall-shield"/);
+  assert.match(customOut, /onclick="openInstallDialog\(\)"[^>]*>Install via \.myshopify\.com OAuth/);
   assert.doesNotMatch(customOut, /href="\/auth\?shop=/);
 
   // Public successful scan on a .myshopify.com store also offers a validated direct OAuth install link

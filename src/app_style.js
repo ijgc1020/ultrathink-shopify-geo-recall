@@ -25,13 +25,15 @@ small,.small {font-size:13px;color:var(--muted)}
 .ico,.ico-xs,.ico-lg {display:inline-block;width:18px;height:18px;flex:none;vertical-align:middle;fill:none;stroke:currentColor;stroke-width:1.75;stroke-linecap:round;stroke-linejoin:round}
 .ico-xs {width:16px;height:16px}
 .ico-lg {width:28px;height:28px}
+.skip {position:absolute;left:-9999px;top:auto;width:1px;height:1px;overflow:hidden}
+.skip:focus {position:fixed;left:16px;top:16px;z-index:80;width:auto;height:auto;overflow:visible;padding:12px 16px;border-radius:8px;background:var(--accent);color:var(--text);font-weight:600;text-decoration:none}
 .wrap {max-width:960px;width:calc(100% - 2 * var(--edge));margin:auto;padding:max(20px,env(safe-area-inset-top)) 0 max(24px,env(safe-area-inset-bottom))}
 .row,.bar,.group,.btn,.link,.session,.badge,.brand,.inline-notice {display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .bar {gap:16px;justify-content:space-between}
 .group {gap:16px}
 .header,.foot {font-size:14px}
 .header {border-bottom:1px solid var(--line);padding-bottom:16px}
-.header a,.foot a {color:var(--muted);text-decoration:none}
+.header a,.foot a {display:inline-flex;align-items:center;min-height:36px;color:var(--muted);text-decoration:none}
 .header a:hover,.foot a:hover {color:var(--accent)}
 .brand {font-size:17px;font-weight:600;letter-spacing:-.02em;flex-wrap:nowrap}
 .brand svg {color:var(--accent)}
@@ -75,6 +77,8 @@ dialog .bar {gap:8px;flex-wrap:wrap}
 dialog .btn {min-width:0;flex:auto}
 .inline-notice:not(:empty) {padding-top:12px}
 .hint {margin-top:8px}
+.err-msg {color:var(--err);font-size:14px;margin-top:8px}
+.err-msg:empty {display:none}
 .rail {display:flex;margin-top:20px;gap:20px;align-items:center;justify-content:space-between;border-top:1px solid var(--line);padding-top:16px}
 .rail p {font-size:14px;color:var(--muted)}
 .rail .link {flex:none}

@@ -109,11 +109,18 @@ let isPro = false;
 let currentReport = null;
 let currentPage = 0;
 let cursors = [null];
-const fileLabels = { found:'Found', unrecognized:'Unrecognized', unavailable:'Unavailable', missing:'Missing' };
+const fileLabels = { found:'Found', unrecognized:'Unrecognized', unavailable:'Unverified (storefront timed out — retry)', missing:'Missing' };
+function setShopError(message){
+  const errEl = $('shopErr');
+  if(errEl) errEl.textContent = message || '';
+  if(message) $('shop').setAttribute('aria-invalid','true');
+  else $('shop').removeAttribute('aria-invalid');
+}
 
 function applySessionShop(shop){
   if(!shop) return;
   authenticatedShop = shop;
+  setShopError('');
   $('shop').value = shop;
   $('shop').readOnly = true;
   syncPricingLinks(derivePricingUrl(shop));
@@ -192,7 +199,8 @@ function sourceName(src) {
   })[src] || 'Storefront';
 }
 function note(title, description, tone=''){
-  return '<div class="note ' + tone + '"><strong>' + esc(title) + '</strong><p>' + esc(description) + '</p></div>';
+  const roleAttr = tone === 'problem' ? ' role="alert"' : '';
+  return '<div class="note' + (tone ? ' ' + tone : '') + '"' + roleAttr + '><strong>' + esc(title) + '</strong><p>' + esc(description) + '</p></div>';
 }
 function viewTable(headings, rows, name, stacked = false){
   const r = stacked ? { t:' role="table"', g:' role="rowgroup"', r:' role="row"', h:' role="columnheader"', d:' role="cell"' } : { t:'', g:'', r:'', h:'', d:'' };
@@ -245,11 +253,21 @@ function renderCoverage(d, alerts){
   }
   if(d.products_with_barcodes === 0) hints.push('No product barcodes were available for comparison.');
   else if(reviewed && feeds.length && !feeds.some((feed) => feed.with_barcodes)) hints.push('Only brand comparisons were possible. Sampled notices contained no usable barcodes.');
+  const truncatedVariants = Number(d.variants_truncated_count) || (d.product_checks || []).filter((row) => row.more_variants).length;
+  const truncatedNotice = truncatedVariants
+    ? note(
+        'Partial variant coverage',
+        truncatedVariants + (truncatedVariants === 1 ? ' product has' : ' products have')
+          + ' more than 10 variants. Variants 11+ were not recall-screened in this batch.',
+        'caution',
+      )
+    : '';
   const sourceRows = feeds.map((feed) => [
     feed.name + (feed.stale ? ' (cached fallback)' : ''), feed.available ? feed.notices : 'Unavailable', feed.available ? feed.with_barcodes : '—',
     feed.fetched_at ? new Date(feed.fetched_at).toLocaleString() : 'Sample',
   ]);
   return note(title,hints.join(' '), alerts.length || missing.length || !reviewed || !d.products_with_barcodes ? 'caution' : '')
+    + truncatedNotice
     + renderAlerts(alerts)
     + (feeds.length ? disclosure('Recall sources and coverage',
         viewTable(['Source','Notices','With codes','Checked'],sourceRows,'Recall sources',true)
@@ -267,19 +285,31 @@ function renderProducts(d){
 function renderReadiness(d){
   const points = d.score_breakdown;
   if(!points) return '';
+  const llmsUnverified = d.llms_status === 'unavailable' || points.llms === null;
+  const ucpUnverified = d.ucp_status === 'unavailable' || points.ucp === null;
   const rows = [
     ['Public listings', d.products_for_export + '/' + d.products_scanned, points.listings + '/40'],
     ['Products with barcodes', d.products_with_barcodes + '/' + d.products_scanned, points.identifiers + '/20'],
-    ['/llms.txt', fileLabels[d.llms_status], points.llms + '/25'],
-    ['/.well-known/ucp', fileLabels[d.ucp_status], points.ucp + '/15'],
+    ['/llms.txt', fileLabels[d.llms_status] || 'Unverified (storefront timed out — retry)', llmsUnverified ? 'Unverified (25 pts)' : points.llms + '/25'],
+    ['/.well-known/ucp', fileLabels[d.ucp_status] || 'Unverified (storefront timed out — retry)', ucpUnverified ? 'Unverified (15 pts)' : points.ucp + '/15'],
   ];
   const next = [];
   if(d.products_with_barcodes < d.products_scanned) next.push('Review missing variant barcodes in Shopify. Public storefronts may omit these values.');
   if(d.products_for_export < d.products_scanned) next.push('Check which products should be published to the online store.');
-  if(!d.has_llms_txt) next.push('Check /llms.txt on your storefront and review the draft below before publishing.');
-  if(!d.has_ucp_manifest) next.push('If your store supports Universal Commerce Protocol, check the manifest at /.well-known/ucp.');
+  if(llmsUnverified) next.push('/llms.txt: Unverified (storefront timed out — retry). Score excludes these 25 points until verified.');
+  else if(!d.has_llms_txt) next.push('Check /llms.txt on your storefront and review the draft below before publishing.');
+  if(ucpUnverified) next.push('/.well-known/ucp: Unverified (storefront timed out — retry). Score excludes these 15 points until verified.');
+  else if(!d.has_ucp_manifest) next.push('If your store supports Universal Commerce Protocol, check the manifest at /.well-known/ucp.');
+  const vp = Number(d.readiness?.verified_points);
+  const vm = Number(d.readiness?.verified_max);
+  const r0 = Number(d.readiness?.score_range?.[0]);
+  const r1 = Number(d.readiness?.score_range?.[1]);
+  const partialSummary = d.readiness?.partial && Number.isFinite(vp) && Number.isFinite(vm) && Number.isFinite(r0) && Number.isFinite(r1)
+    ? '<p class="small">Partial score: ' + esc(String(vp)) + '/' + esc(String(vm)) + ' verified points (range ' + esc(String(r0)) + '–' + esc(String(r1)) + '/100). Retry unverified storefront checks.</p>'
+    : '';
   return disclosure('Data readiness score and next steps',
     viewTable(['Signal','Result','Points'],rows,'Data readiness')
+    + partialSummary
     + '<p class="small">Our score measures signals we could verify. It cannot predict shopping rankings or product safety.</p>'
     + (next.length ? '<ul class="guidance">' + next.map((item) => '<li>' + esc(item) + '</li>').join('') + '</ul>' : ''));
 }
@@ -307,7 +337,7 @@ function renderInstallPrompt(d){
   const myshopify = pricingDomain(d.store_domain || $('shop')?.value || '');
   const direct = myshopify
     ? '<a class="btn btn-sm" href="/auth?shop=' + encodeURIComponent(myshopify) + '">Install on ' + esc(myshopify) + ' ' + ico('arrow','ico-xs') + '</a>'
-    : '';
+    : '<button type="button" class="btn btn-sm" onclick="openInstallDialog()">Install via .myshopify.com OAuth ' + ico('arrow','ico-xs') + '</button>';
   return '<div class="install-card" id="scanInstallCta"><div>'
     + '<strong>' + ico('shield','ico-xs') + 'Install free on your Shopify store</strong>'
     + '<p>Install free on your Shopify store to auto-audit all SKUs &amp; download your <code>/llms.txt</code>.</p></div>'
@@ -332,12 +362,21 @@ function renderReport(d){
       + (d.authenticated_admin ? '' : publicRecovery()) + '</div>';
   }
   const score = Math.max(0,Math.min(100,Number(d.ai_shopping_geo_score) || 0));
-  const meter = '<span class="meter" aria-hidden="true"><i style="--percentage:' + score + '%"></i></span>';
+  const partialReadiness = Boolean(d.readiness?.partial || d.llms_status === 'unavailable' || d.ucp_status === 'unavailable');
+  const scoreRange = Array.isArray(d.readiness?.score_range) ? d.readiness.score_range : null;
+  const verifiedMax = Number(d.readiness?.verified_max) || 0;
+  const scoreValue = partialReadiness && scoreRange && scoreRange[1] > scoreRange[0]
+    ? scoreRange[0] + '–' + scoreRange[1] + '/100'
+    : score + '/100';
+  const meter = '<span class="meter" aria-hidden="true"><i style="--percentage:' + score + '%"></i></span>'
+    + (partialReadiness
+      ? '<span class="number">Partial · ' + (verifiedMax ? score + '/' + verifiedMax + ' verified' : 'retry unverified checks') + '</span>'
+      : '');
   return start + '<button type="button" class="btn btn-sm" onclick="saveReport()">' + ico('download','ico-xs') + 'Save report</button></div>'
     + (d.sample ? '<p class="small">Fictional products and notices. No store was scanned.</p>' : '')
     + (d.catalog_source === 'sitemap_products_xml' ? note('Listings only','The public sitemap provides product links and titles. This check cannot verify barcodes, stock or variants.','caution') : '')
     + (d.skipped_products ? note('Partial catalog',d.skipped_products + (d.skipped_products === 1 ? ' incomplete product record was excluded.' : ' incomplete product records were excluded.'),'caution') : '')
-    + '<div class="kpi">' + metric('Data readiness',score + '/100',meter,'good')
+    + '<div class="kpi">' + metric('Data readiness',scoreValue,meter,partialReadiness ? 'warn' : 'good')
     + metric('Products',total,'<span class="number">' + (Number(d.products_with_barcodes) || 0) + ' with codes</span>')
     + metric('Notices',checked,'<span class="number">Sampled</span>')
     + metric('Possible matches',checked ? alerts.length : '—','<span class="number">' + (alerts.length ? 'Review below' : checked ? 'In this sample' : 'Unavailable') + '</span>',alerts.length ? 'warn' : '')
@@ -400,7 +439,7 @@ function showReport(data, page){
 }
 function showSample(){
   if(isScanning || authenticatedShop) return;
-  $('shop').removeAttribute('aria-invalid');
+  setShopError('');
   showReport(demo,0);
   showToast('Sample report opened','ok');
 }
@@ -413,14 +452,14 @@ async function runScan(page=0){
   const shop = authenticatedShop || $('shop').value.trim();
   const out = $('out');
   if(!shop){
-    $('shop').setAttribute('aria-invalid','true');
+    setShopError('Enter a store domain to scan.');
     $('shop').focus?.();
     showToast('Enter a store domain to scan','error');
     return;
   }
   const cursor = cursors[page];
   if(page && !cursor) return;
-  $('shop').removeAttribute('aria-invalid');
+  setShopError('');
   const preserve = currentReport && currentReport.authenticated_admin && currentReport.store_domain === shop;
   if(!preserve) {
     currentReport = null;
@@ -465,7 +504,7 @@ async function runScan(page=0){
       if($('intro')) $('intro').hidden = Boolean(authenticatedShop);
     }
     if(/invalid public/i.test(message)) {
-      $('shop').setAttribute('aria-invalid','true');
+      setShopError(message);
       $('shop').focus?.();
     }
     showToast(message,'error');
@@ -543,7 +582,7 @@ window.addEventListener('DOMContentLoaded', async () => {
     });
   }
   $('shop').addEventListener('input', () => {
-    $('shop').removeAttribute('aria-invalid');
+    setShopError('');
     if(!authenticatedShop && !isScanning && $('out').innerHTML){
       $('out').innerHTML = '';
       currentReport = null;

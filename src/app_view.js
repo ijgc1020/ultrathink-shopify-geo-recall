@@ -157,12 +157,13 @@ export function renderAppHtml(clientId, defaultShop, pricingUrl, appHandle, incl
 </head>
 <body>
 ${SVG_SPRITE}
+<a class="skip" href="#main">Skip to catalog scanner</a>
 <div class="wrap">
   <header class="bar header">
     <div class="brand">${uiIcon('shield','ico-lg')}Ultrathink Labs<small>Shopify</small></div>
     <div class="group"><span class="session" id="authStatus">${uiIcon('globe','ico-xs')}Public storefront</span><a href="#billingCard">Plans</a></div>
   </header>
-  <main>
+  <main id="main">
     <div class="hero">
       <div class="hero-copy">
         <h1>GEO &amp; Recall Shield</h1>
@@ -174,10 +175,11 @@ ${SVG_SPRITE}
       <form id="scanForm" class="scan" onsubmit="handleScanSubmit(event)" novalidate>
         <label for="shop">Shopify store domain</label>
         <div class="scan-controls">
-          <div class="input-wrap">${uiIcon('globe')}<input id="shop" name="shop" type="text" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="your-store.myshopify.com" value="${safeDefaultShop}" required aria-describedby="shopHint" /></div>
+          <div class="input-wrap">${uiIcon('globe')}<input id="shop" name="shop" type="text" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="your-store.myshopify.com" value="${safeDefaultShop}" required aria-describedby="shopHint shopErr" /></div>
           <button type="submit" id="scanBtn" class="btn primary">${uiIcon('scan')}Scan catalog</button>
         </div>
         <div class="hint" id="shopHint">Use your public storefront URL or <code>.myshopify.com</code> domain. Scans are read-only.</div>
+        <div id="shopErr" class="err-msg" role="alert"></div>
       </form>
       <noscript>Enable JavaScript to scan a catalog.</noscript>
       <div id="intro" class="rail">

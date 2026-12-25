@@ -19,6 +19,8 @@ import {
 const BASE = 'https://app.eurocompliancestudio.com';
 const SECRET = 'test_shopify_secret_key_2026';
 const API_KEY = 'c0e7a4105741812ff095e69ed281f8ab';
+const LIVE_NETWORK = process.env.LIVE_NETWORK === '1';
+const now = Math.floor(Date.now() / 1000);
 const ENV = {
   SHOPIFY_API_KEY: API_KEY,
   SHOPIFY_API_SECRET: SECRET,
@@ -62,6 +64,68 @@ async function withMockFetch(mockFn, runFn) {
   }
 }
 
+const MOCK_PNG_BYTES = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+const MOCK_MP4_BYTES = new Uint8Array(256);
+MOCK_MP4_BYTES.set([0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6f, 0x6d], 0);
+for (let i = 12; i < MOCK_MP4_BYTES.length; i++) MOCK_MP4_BYTES[i] = i & 0xff;
+
+function createOfflineFixtureFetch() {
+  const todayIso = new Date().toISOString();
+  const colourpopProducts = [
+    { id: 1001, handle: 'super-shock-shadow', title: 'Super Shock Shadow', vendor: 'ColourPop', variants: [{ price: '7.00', sku: 'CP-SSS-01', barcode: '810012345678', available: true }] },
+    { id: 1002, handle: 'lippie-stix', title: 'Lippie Stix', vendor: 'ColourPop', variants: [{ price: '8.00', sku: 'CP-LS-02', barcode: '810012345685', available: true }] },
+    { id: 1003, handle: 'pretty-fresh-tint', title: 'Pretty Fresh Tinted Moisturizer', vendor: 'ColourPop', variants: [{ price: '15.00', sku: 'CP-PF-03', barcode: '810012345692', available: true }] },
+    { id: 1004, handle: 'brow-boss-gel', title: 'Brow Boss Gel', vendor: 'ColourPop', variants: [{ price: '8.00', sku: 'CP-BB-04', barcode: '810012345708', available: true }] },
+    { id: 1005, handle: 'lux-lip-oil', title: 'Lux Lip Oil', vendor: 'ColourPop', variants: [{ price: '10.00', sku: 'CP-LL-05', barcode: '810012345715', available: true }] },
+    { id: 1006, handle: 'ultra-blotted-lip', title: 'Ultra Blotted Lip', vendor: 'ColourPop', variants: [{ price: '9.00', sku: 'CP-UB-06', barcode: '', available: true }] },
+  ];
+  const rappelConsoResults = [
+    { numero_fiche: '2026-12-001', marque_produit: 'Maison Lumiere', libelle: 'Bougie parfumee', identification_produits: ['3760123456789$LOT01$2026-12-01'], lien_vers_la_fiche_rappel: 'https://rappel.conso.gouv.fr/fiche-rappel/2026-12-001', date_publication: todayIso },
+    { numero_fiche: '2026-12-002', marque_produit: 'Atelier Nord', libelle: 'Gourde inox 500ml', identification_produits: ['3760123456796$LOT02$2026-12-02'], lien_vers_la_fiche_rappel: 'https://rappel.conso.gouv.fr/fiche-rappel/2026-12-002', date_publication: todayIso },
+    { numero_fiche: '2026-12-003', marque_produit: 'Bambino Care', libelle: 'Biberon verre', identification_produits: ['3760123456802$LOT03$2026-12-03'], lien_vers_la_fiche_rappel: 'https://rappel.conso.gouv.fr/fiche-rappel/2026-12-003', date_publication: todayIso },
+    { numero_fiche: '2026-12-004', marque_produit: 'Veloce Sport', libelle: 'Casque urbain', identification_produits: ['3760123456819$LOT04$2026-12-04'], lien_vers_la_fiche_rappel: 'https://rappel.conso.gouv.fr/fiche-rappel/2026-12-004', date_publication: todayIso },
+  ];
+  const cpscResults = [
+    { RecallID: 9001, RecallNumber: '26-001', RecallDate: todayIso, Title: 'Nordic Kettle Recall', URL: 'https://www.cpsc.gov/Recalls/2026/nordic-kettle', ProductUPCs: [{ UPC: '012345678905' }], Products: [{ Name: 'Nordic Kettle' }], Manufacturers: [{ Name: 'Nordic Home' }] },
+    { RecallID: 9002, RecallNumber: '26-002', RecallDate: todayIso, Title: 'Solar Power Bank Recall', URL: 'https://www.cpsc.gov/Recalls/2026/solar-bank', ProductUPCs: [{ UPC: '012345678912' }], Products: [{ Name: 'Solar Power Bank' }], Manufacturers: [{ Name: 'Lumen Pro' }] },
+    { RecallID: 9003, RecallNumber: '26-003', RecallDate: todayIso, Title: 'Infant Sleep Sack Recall', URL: 'https://www.cpsc.gov/Recalls/2026/sleep-sack', ProductUPCs: [{ UPC: '012345678929' }], Products: [{ Name: 'Infant Sleep Sack' }], Manufacturers: [{ Name: 'Cozy Nest' }] },
+    { RecallID: 9004, RecallNumber: '26-004', RecallDate: todayIso, Title: 'Camping Stove Recall', URL: 'https://www.cpsc.gov/Recalls/2026/camp-stove', ProductUPCs: [{ UPC: '012345678936' }], Products: [{ Name: 'Camping Stove' }], Manufacturers: [{ Name: 'Trail Peak' }] },
+  ];
+  return async (input, init = {}) => {
+    const u = typeof input === 'string' ? input : input?.url || String(input);
+    const method = (init?.method || 'GET').toUpperCase();
+    if (u.includes('raw.githubusercontent.com') && u.endsWith('billing_fix_proof.png')) {
+      return new Response(method === 'HEAD' ? null : MOCK_PNG_BYTES, {
+        status: 200,
+        headers: { 'content-type': 'image/png', 'content-length': String(MOCK_PNG_BYTES.byteLength), etag: '"fixture-proof-png"' },
+      });
+    }
+    if (u.includes('raw.githubusercontent.com') && (u.endsWith('demo_screencast.mp4') || u.endsWith('walkthrough-1.7.mp4'))) {
+      return new Response(method === 'HEAD' ? null : MOCK_MP4_BYTES, {
+        status: 200,
+        headers: { 'content-type': 'video/mp4', 'content-length': String(MOCK_MP4_BYTES.byteLength), 'accept-ranges': 'bytes', etag: '"fixture-demo-mp4"' },
+      });
+    }
+    if (u.startsWith('https://colourpop.com/products.json')) {
+      return Response.json({ products: colourpopProducts });
+    }
+    if (u === 'https://colourpop.com/llms.txt' || u === 'https://colourpop.com/.well-known/ucp') {
+      return new Response('Not Found', { status: 404 });
+    }
+    if (u.includes('data.economie.gouv.fr')) {
+      return Response.json({ total_count: rappelConsoResults.length, results: rappelConsoResults });
+    }
+    if (u.includes('saferproducts.gov')) {
+      return Response.json(cpscResults);
+    }
+    throw new Error(`Unexpected live network fetch in offline test mode: ${u}`);
+  };
+}
+
+if (!LIVE_NETWORK) {
+  globalThis.fetch = createOfflineFixtureFetch();
+}
+
 // 1. Health, Embedded CSP frame-ancestors, Security Headers, App Bridge meta, and JS syntax check
 const hResp = await call('/health');
 assert.equal(hResp.headers.get('cache-control'), 'no-store');
@@ -75,7 +139,7 @@ assert.equal(hResp.headers.get('access-control-allow-origin'), null, 'Untrusted/
 assert.equal(hResp.headers.get('vary'), 'Origin');
 const h = await hResp.json();
 assert.equal(h.status, 'ok');
-assert.equal(h.version, '1.8.8');
+assert.equal(h.version, '1.8.9');
 // Webhook 405 must emit RFC 9110 Allow: POST + COOP, while embedded /app omits COOP so Shopify Admin iframe stays intact
 const wh405 = await call('/webhooks/compliance', { method: 'GET' });
 assert.equal(wh405.status, 405);
@@ -86,6 +150,7 @@ assert.equal(embResp.status, 200);
 assert.equal(embResp.headers.get('cross-origin-opener-policy'), null, 'Embedded Shopify Admin iframe must not set COOP same-origin');
 assert.equal(h.domain, 'app.eurocompliancestudio.com');
 assert.equal('createProSubscription' in recallGeo, false, 'Dead createProSubscription must be removed');
+assert.equal('fetchAdminProducts' in recallGeo, false, 'Dead fetchAdminProducts must be removed');
 
 // CORS allowlist enforcement on /api/* and /health
 for (const allowedOrigin of ['https://app.eurocompliancestudio.com', 'https://admin.shopify.com', 'https://eurocompliancestudio.com']) {
@@ -119,11 +184,19 @@ const sitemapBody = await sitemapRes.text();
 assert(sitemapBody.includes('<loc>https://app.eurocompliancestudio.com/</loc>'));
 assert.equal((await call('/sitemap.xml', { method: 'HEAD' })).status, 200);
 
-// Top-level Shopify install with hmac + shop (not embedded, no session) immediately redirects to OAuth!
-const autoAuth = await call('/app?shop=acme.myshopify.com&hmac=abcd1234&timestamp=1700000000');
+// Top-level Shopify install with verified fresh hmac + shop (not embedded, no session) immediately redirects to OAuth; forged or stale hmac must NOT redirect!
+const validAutoSp = signOAuthParams({ shop: 'acme.myshopify.com', timestamp: String(now) });
+const autoAuth = await call(`/app?${validAutoSp}`);
 assert.equal(autoAuth.status, 302);
 assert((autoAuth.headers.get('location') || '').startsWith('https://acme.myshopify.com/admin/oauth/authorize?'));
 assert.equal(autoAuth.headers.get('cache-control'), 'no-store');
+const forgedAutoAuth = await call(`/app?shop=acme.myshopify.com&hmac=abcd1234&timestamp=${now}`);
+assert.equal(forgedAutoAuth.status, 200, 'Forged hmac must not trigger OAuth redirect or overwrite ut_oauth_state');
+assert.equal(forgedAutoAuth.headers.get('set-cookie'), null);
+const staleAutoSp = signOAuthParams({ shop: 'acme.myshopify.com', timestamp: '1700000000' });
+const staleAutoAuth = await call(`/app?${staleAutoSp}`);
+assert.equal(staleAutoAuth.status, 200, 'Stale timestamp hmac must not trigger OAuth redirect');
+assert.equal(staleAutoAuth.headers.get('set-cookie'), null);
 
 const appResp = await call('/app?shop=acme.myshopify.com&embedded=1');
 const EXPECTED_CSP_ACME = [
@@ -191,6 +264,9 @@ for (const id of referencedIds) {
 }
 
 // Design craft, accessibility, OKLCH, responsive mobile 2x2 KPI, and SVG identity invariants
+assert(html.includes('<a class="skip" href="#main">Skip to catalog scanner</a>') && html.includes('<main id="main">'), 'Expected WCAG 2.4.1 skip link and main landmark');
+assert(html.includes('aria-describedby="shopHint shopErr"') && html.includes('<div id="shopErr" class="err-msg" role="alert"></div>'), 'Expected WCAG 3.3.1 persistent inline #shopErr alert');
+assert(html.includes('.header a,.foot a {display:inline-flex;align-items:center;min-height:36px;'), 'Expected WCAG 2.5.8 global 36px link targets');
 assert(html.includes('<label for="shop"'), 'Expected explicit <label for="shop">');
 assert(html.includes('tabular-nums'), 'Expected font-variant-numeric: tabular-nums');
 assert(html.includes('prefers-reduced-motion'), 'Expected @media (prefers-reduced-motion: reduce)');
@@ -222,6 +298,7 @@ const makeMockEl = (extra = {}) => ({
 });
 const mockEls = {
   shop: makeMockEl({ value: 'acme.myshopify.com' }),
+  shopErr: makeMockEl({ textContent: '' }),
   scanBtn: makeMockEl(),
   out: makeMockEl(),
   toast: makeMockEl(),
@@ -326,7 +403,21 @@ assert(mockEls.toast.innerHTML.includes('2 possible matches to review'));
 mockScanPayload = { ok: false, status: 400, body: { error: 'Invalid public Shopify store domain' } };
 await clientCheck.runScan();
 assert.equal(mockEls.scanBtn.disabled, false);
-assert(mockEls.out.innerHTML.includes('Catalog scan failed') && mockEls.out.innerHTML.includes('Invalid public Shopify store domain'));
+assert(mockEls.out.innerHTML.includes('role="alert"') && mockEls.out.innerHTML.includes('Catalog scan failed') && mockEls.out.innerHTML.includes('Invalid public Shopify store domain'));
+assert.equal(mockEls.shopErr.textContent, 'Invalid public Shopify store domain');
+assert.equal(mockEls.shop.attrs['aria-invalid'], 'true');
+
+// Empty #shop submission must populate persistent #shopErr alert and aria-invalid="true" (WCAG 3.3.1)
+const emptyClient = new Function('document', 'window', 'fetch', 'setTimeout', 'clearTimeout', `${scriptSrc}\nreturn { runScan };`)(
+  { getElementById: (id) => ({ shop: makeMockEl({ value: '   ' }), shopErr: mockEls.shopErr, scanBtn: makeMockEl(), out: makeMockEl(), toast: makeMockEl() })[id] || null },
+  { addEventListener() {} },
+  async () => { throw new Error('Should not fetch on empty shop'); },
+  () => 1,
+  () => {},
+);
+mockEls.shopErr.textContent = '';
+await emptyClient.runScan();
+assert.equal(mockEls.shopErr.textContent, 'Enter a store domain to scan.');
 
 // 2. Mandatory GDPR Compliance Webhook HMAC verification (GET->405, >262KB->413, bad->401, good->200)
 const payload = JSON.stringify({ shop_id: 123, shop_domain: 'acme.myshopify.com', note: 'café' });
@@ -432,7 +523,6 @@ await withMockFetch(
 );
 
 // 4. App Bridge HS256 Session Token JWT hardening (valid, skew, iss, nbf, alg:none, dest port/userinfo/path)
-const now = Math.floor(Date.now() / 1000);
 const validPayload = { aud: API_KEY, dest: 'https://acme.myshopify.com', iss: 'https://acme.myshopify.com/admin', sub: '42', nbf: now - 10, exp: now + 300 };
 const validJwt = signTestJwt(validPayload);
 const parsedJwt = await verifySessionTokenJwt(validJwt, API_KEY, SECRET, now);
@@ -477,12 +567,18 @@ assert.equal((await call('/app?shop=acme.myshopify.com&embedded=1', { headers: {
 assert.equal((await call('/api/billing/status?shop=acme.myshopify.com', { headers: { cookie: 'ut_shopify_sess=%ZZ' } })).status, 200);
 assert.equal((await call('/api/billing/subscribe', { method: 'POST', headers: { cookie: 'ut_shopify_sess=%ZZ' } })).status, 401);
 
-// Stale / cross-shop cookie trap on /app
+// Stale / cross-shop cookie trap on /app with verified OAuth HMAC, plus forged HMAC preserving valid session
 const otherShopCookie = await sealTokenCookie({ shop: 'other.myshopify.com', accessToken: 'shpat_other', iat: now, exp: now + 600 }, SECRET);
 const staleCookie = await sealTokenCookie({ shop: 'acme.myshopify.com', accessToken: 'shpat_old', iat: now - 600, exp: now + 600 }, SECRET);
-assert.equal((await call(`/app?shop=acme.myshopify.com&hmac=abcd&timestamp=${now}`, { headers: { cookie: `ut_shopify_sess=${encodeURIComponent(otherShopCookie)}` } })).status, 302);
-assert.equal((await call(`/app?shop=acme.myshopify.com&hmac=abcd&timestamp=${now}`, { headers: { cookie: `ut_shopify_sess=${encodeURIComponent(staleCookie)}` } })).status, 302);
-assert.equal((await call(`/app?shop=acme.myshopify.com&hmac=abcd&timestamp=${now}`, { headers: { cookie: `ut_shopify_sess=${encodeURIComponent(sealed)}` } })).status, 200);
+const validTrapSp = signOAuthParams({ shop: 'acme.myshopify.com', timestamp: String(now) });
+assert.equal((await call(`/app?${validTrapSp}`, { headers: { cookie: `ut_shopify_sess=${encodeURIComponent(otherShopCookie)}` } })).status, 302);
+assert.equal((await call(`/app?${validTrapSp}`, { headers: { cookie: `ut_shopify_sess=${encodeURIComponent(staleCookie)}` } })).status, 302);
+assert.equal((await call(`/app?${validTrapSp}`, { headers: { cookie: `ut_shopify_sess=${encodeURIComponent(sealed)}` } })).status, 200);
+const forgedOnValidSess = await call(`/?shop=acme.myshopify.com&hmac=forged1234&timestamp=${now + 999}`, {
+  headers: { cookie: `ut_shopify_sess=${encodeURIComponent(sealed)}` },
+});
+assert.equal(forgedOnValidSess.status, 200, 'Forged hmac on GET / must preserve valid session without redirecting');
+assert.equal(forgedOnValidSess.headers.get('set-cookie'), null);
 
 // 6. GTIN recall matching (plus placeholder brand ignore), Billing auth/status/mocked subscriptions, token-exchange dedup & SSRF guard
 const gtMatches = matchCatalogRecalls(
@@ -738,4 +834,4 @@ await withMockFetch(
   },
 );
 
-console.log(`PASS Shopify GEO & Recall Shield v1.8.8: CSP+HSTS+CORS+COOP+Allow405+SEO=PASS, AppBridge=PASS, ManagedPricing=PASS, JWT+AESGCM+CSRF=PASS, GDPR=200/401/405/413, GTINMatch=PASS, BillingAuth+SubMocks=PASS, StaticCache=200/304, SitemapCap=25, LiveScan=${scan.products_scanned} products, Recalls=${scan.global_recalls_checked}`);
+console.log(`PASS Shopify GEO & Recall Shield v1.8.9 (${LIVE_NETWORK ? 'LIVE' : 'OFFLINE'}): CSP+HSTS+CORS+COOP+Allow405+SEO=PASS, AppBridge=PASS, ManagedPricing=PASS, JWT+AESGCM+CSRF=PASS, GDPR=200/401/405/413, GTINMatch=PASS, BillingAuth+SubMocks=PASS, StaticCache=200/304, SitemapCap=25, StoreScan=${scan.products_scanned} products, Recalls=${scan.global_recalls_checked}`);

@@ -109,7 +109,13 @@ test('data readiness scoring excludes recall overlaps and does not grade an empt
   assert.equal(full.ai_shopping_geo_score,100);
   assert.equal(report({records:[]}).ai_shopping_geo_score,100);
   assert.equal(report({products:[]}).ai_shopping_geo_score,0);
-  assert.equal(report({llms:'unavailable',ucp:'missing'}).ai_shopping_geo_score,60);
+  const partialReport = report({llms:'unavailable',ucp:'missing'});
+  assert.equal(partialReport.ai_shopping_geo_score,60);
+  assert.equal(partialReport.score_breakdown.llms,null);
+  assert.equal(partialReport.score_breakdown.ucp,0);
+  assert.equal(partialReport.readiness.partial,true);
+  assert.deepEqual(partialReport.readiness.unverified_checks,['/llms.txt']);
+  assert.deepEqual(partialReport.readiness.score_range,[60,85]);
   assert.equal(report({products:[]}).generated_llms_txt,'');
   assert.deepEqual(full.product_checks[0], {
     title: product.title, exportable:true, variants:1, more_variants:false, barcodes:1, alerts:1,
@@ -205,10 +211,18 @@ test('Admin page continuation verifies plan, shop binding, cursor and storefront
     }}});
   });
   assert.equal((await run()).status,401);
-  assert.equal((await run({headers})).status,403);
+  const freeResp = await run({headers});
+  assert.equal(freeResp.status,402);
+  const freeBody = await freeResp.json();
+  assert.equal(freeBody.code,'PRO_PLAN_REQUIRED');
+  assert.match(freeBody.upgrade_url,/admin\.shopify\.com\/store\/fixture\/charges\//);
+  assert.equal(freeBody.product_checks,undefined);
+  assert.equal(pages.length,0,'Free 402 pagination must NOT execute Admin GraphQL product scan before Pro authorization');
   plan='offline';
-  assert.equal((await run({headers})).status,503);
-  assert.equal(pages.length,0);
+  const offlineResp = await run({headers});
+  assert.equal(offlineResp.status,503);
+  assert.equal((await offlineResp.json()).product_checks,undefined);
+  assert.equal(pages.length,0,'Offline 503 pagination must NOT execute Admin GraphQL product scan when plan verification fails');
   plan='pro';
   const response=await run({headers});
   assert.equal(response.status,200);
@@ -216,6 +230,7 @@ test('Admin page continuation verifies plan, shop binding, cursor and storefront
   assert.deepEqual(pages,[[shop,'next=+']]);
   assert.equal(data.next_cursor,'last');
   assert.equal(data.products_for_export,1);
+  assert.equal(data.variants_truncated_count,2);
   assert(data.product_checks[0].more_variants);
   assert.doesNotMatch(data.generated_llms_txt,/Private|12\.99/);
   assert.equal(data.authenticated_admin,true);
@@ -749,7 +764,7 @@ test('top-level crash guard logs sanitized 1-line JSON and returns safe 500 JSON
     assert(!entry.includes('\n'), 'Log entry must be single-line JSON');
     const parsed = JSON.parse(entry);
     assert.equal(parsed.event, 'unhandled_worker_error');
-    assert.equal(parsed.version, '1.8.8');
+    assert.equal(parsed.version, '1.8.9');
     assert(!entry.includes('shpat_supersecret'));
     assert(!entry.includes('topsecretcookie'));
     assert(!entry.includes('secret_query'));

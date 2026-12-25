@@ -1,0 +1,38 @@
+name: Live Canary
+
+on:
+  schedule:
+    - cron: '0 */12 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  live-canary:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '22'
+      - name: Verify live edge health & discovery endpoints
+        run: |
+          set -euo pipefail
+          HEALTH="$(curl -fsS --max-time 20 https://app.eurocompliancestudio.com/health)"
+          echo "$HEALTH"
+          node -e "const d = JSON.parse(process.argv[1]); if (d.status !== 'ok' || !d.version) process.exit(1);" "$HEALTH"
+          LLMS_HDRS="$(curl -fsSI --max-time 20 https://app.eurocompliancestudio.com/llms.txt)"
+          printf '%s\n' "$LLMS_HDRS" | head -n 5
+          UCP_HDRS="$(curl -fsSI --max-time 20 https://app.eurocompliancestudio.com/.well-known/ucp)"
+          printf '%s\n' "$UCP_HDRS" | head -n 5
+      - name: Verify live edge storefront scan
+        run: |
+          set -euo pipefail
+          SCAN="$(curl -fsS --max-time 30 'https://app.eurocompliancestudio.com/api/scan?shop=colourpop.com')"
+          node -e "const d = JSON.parse(process.argv[1]); console.log({ store: d.store_domain, products: d.products_scanned, recalls: d.global_recalls_checked, score: d.ai_shopping_geo_score }); if (d.store_domain !== 'colourpop.com' || d.products_scanned < 1) process.exit(1);" "$SCAN"
+      - name: Run live network Worker integration probes
+        env:
+          LIVE_NETWORK: '1'
+        run: node test_shopify_app.mjs

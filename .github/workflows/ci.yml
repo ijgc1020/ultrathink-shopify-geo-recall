@@ -14,13 +14,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: '22'
       - name: Run offline unit, recovery, and differential fuzz tests
         run: npm run test:offline
-      - name: Run full Shopify Worker integration suite
+      - name: Run deterministic Shopify Worker integration suite (offline default)
         run: node test_shopify_app.mjs
       - name: Verify Cloudflare Worker bundle dry-run & gzip budget
         run: npx --yes wrangler@4 deploy --dry-run | tee /tmp/wrangler-dry.log && node -e "const fs=require('fs');const s=fs.readFileSync('/tmp/wrangler-dry.log','utf8');const m=s.match(/gzip:\s*([0-9.]+)\s*KiB/i);if(!m)process.exit(1);const g=Number(m[1]);console.log('Gzip KiB:',g);if(g>120)process.exit(1);"

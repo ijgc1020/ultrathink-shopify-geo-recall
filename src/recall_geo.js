@@ -18,6 +18,7 @@ const DEFAULT_API_VERSION = '2026-10';
 const ADMIN_GRAPHQL_TIMEOUT_MS = 6000;
 const UPSTREAM_FETCH_TIMEOUT_MS = 5000;
 const MAX_CATALOG_BYTES = 4 * 1024 * 1024;
+const MAX_SHOPIFY_JSON_BYTES = 2 * 1024 * 1024;
 const MAX_MANIFEST_BYTES = 65_536;
 const MAX_LLMS_BYTES = 4096;
 const MAX_SITEMAP_BYTES = 131_072;
@@ -82,6 +83,44 @@ function formatPlanPrice(amount, currencyCode, interval) {
   return code === 'USD' ? `$${amount.toFixed(2)}${suffix}` : `${code} ${amount.toFixed(2)}${suffix}`;
 }
 
+async function readBoundedJson(resp, maxBytes = MAX_SHOPIFY_JSON_BYTES) {
+  const cl = Number(resp?.headers?.get?.('content-length') || 0);
+  if (Number.isFinite(cl) && cl > maxBytes) {
+    cancelBody(resp);
+    throw new Error('Shopify response exceeds size limit');
+  }
+  if (!resp?.body || typeof resp.body.getReader !== 'function') {
+    const text = await resp.text();
+    if (new TextEncoder().encode(text).byteLength > maxBytes) throw new Error('Shopify response exceeds size limit');
+    return JSON.parse(text);
+  }
+  const reader = resp.body.getReader();
+  const chunks = [];
+  let received = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value?.byteLength) continue;
+      received += value.byteLength;
+      if (received > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error('Shopify response exceeds size limit');
+      }
+      chunks.push(value);
+    }
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    throw err;
+  } finally {
+    reader.releaseLock?.();
+  }
+  const merged = new Uint8Array(received);
+  let offset = 0;
+  for (const chunk of chunks) { merged.set(chunk, offset); offset += chunk.byteLength; }
+  return JSON.parse(DEC.decode(merged));
+}
+
 async function fetchAdminGraphql(shop, accessToken, apiVersion, payload) {
   const url = `https://${shop}/admin/api/${apiVersion}/graphql.json`;
   const body = JSON.stringify(payload);
@@ -108,7 +147,7 @@ async function fetchAdminGraphql(shop, accessToken, apiVersion, payload) {
       continue;
     }
     if (!resp.ok) return { ok: false, status: resp.status, resp, json: null };
-    const json = await resp.json();
+    const json = await readBoundedJson(resp, MAX_SHOPIFY_JSON_BYTES);
     const throttled = Array.isArray(json?.errors) && json.errors.length > 0 &&
       json.errors.every((e) => e?.extensions?.code === 'THROTTLED');
     if (throttled && attempt === 0) {
@@ -185,7 +224,7 @@ async function postShopifyOAuthToken(shop, body, errLabel) {
     cancelBody(resp);
     throw new Error(`${errLabel} failed (${resp.status})`);
   }
-  const data = await resp.json();
+  const data = await readBoundedJson(resp, MAX_SHOPIFY_JSON_BYTES);
   if (!data?.access_token) throw new Error(`${errLabel} returned no access_token`);
   return data.access_token;
 }
@@ -241,10 +280,6 @@ async function fetchAdminPage(shop, accessToken, apiVersion, after = null) {
   }));
   const nextCursor = connection.pageInfo?.hasNextPage ? connection.pageInfo.endCursor : null;
   return { products, nextCursor, catalogSource: 'shopify_admin_graphql', prodStatus: status };
-}
-
-export async function fetchAdminProducts(shop, accessToken, apiVersion = DEFAULT_API_VERSION) {
-  return (await fetchAdminPage(shop, accessToken, apiVersion)).products;
 }
 
 function markdownText(value) {
@@ -501,9 +536,10 @@ export async function scanShopifyStore(rawDomain, options = {}, ctx = null) {
       code: denied ? 'PUBLIC_CATALOG_RESTRICTED' : 'PUBLIC_CATALOG_UNAVAILABLE',
       error: denied ? 'The storefront declined the public catalog request. No products were screened.'
         : 'The public catalog could not be loaded. No products were screened.',
-      products_scanned: 0, ai_shopping_geo_score: null, global_recalls_checked: 0,
+      products_scanned: 0, variants_truncated_count: 0, ai_shopping_geo_score: null, global_recalls_checked: 0,
       recall_alerts_count: null, generated_llms_txt: '',
       llms_status: 'unavailable', ucp_status: 'unavailable',
+      readiness: { partial: false, status: 'unavailable', verified_points: 0, verified_max: 0, score_range: [0, 0], unverified_checks: [] },
     };
   }
   if (!catalog.products.length) {
@@ -537,11 +573,31 @@ export function buildScanReport({ domain, products, catalogSource, prodStatus, n
   }));
   const listed = rows.filter((row) => row.exportable).length;
   const coded = rows.filter((row) => row.barcodes).length;
+  const variantsTruncatedCount = rows.filter((row) => row.more_variants).length;
+  const unverifiedChecks = [];
+  if (llms === 'unavailable') unverifiedChecks.push('/llms.txt');
+  if (ucp === 'unavailable') unverifiedChecks.push('/.well-known/ucp');
   // This rubric estimates data readiness only. Recall mentions are never a ranking signal.
   const points = {
     listings: rows.length ? Math.round(40 * listed / rows.length) : 0,
     identifiers: rows.length ? Math.round(20 * coded / rows.length) : 0,
-    llms: llms === 'found' ? 25 : 0, ucp: ucp === 'found' ? 15 : 0,
+    llms: llms === 'unavailable' ? null : (llms === 'found' ? 25 : 0),
+    ucp: ucp === 'unavailable' ? null : (ucp === 'found' ? 15 : 0),
+  };
+  const verifiedPoints = rows.length
+    ? points.listings + points.identifiers + (points.llms || 0) + (points.ucp || 0)
+    : 0;
+  const verifiedMax = rows.length
+    ? 60 + (llms === 'unavailable' ? 0 : 25) + (ucp === 'unavailable' ? 0 : 15)
+    : 0;
+  const unverifiedPoints = rows.length ? 100 - verifiedMax : 0;
+  const readiness = {
+    partial: Boolean(rows.length && unverifiedChecks.length),
+    status: !rows.length ? 'empty' : unverifiedChecks.length ? 'partial' : 'complete',
+    verified_points: verifiedPoints,
+    verified_max: verifiedMax,
+    score_range: rows.length ? [verifiedPoints, verifiedPoints + unverifiedPoints] : [0, 0],
+    unverified_checks: rows.length ? unverifiedChecks : [],
   };
   return {
     store_domain: domain, scanned_at: new Date().toISOString(),
@@ -550,10 +606,11 @@ export function buildScanReport({ domain, products, catalogSource, prodStatus, n
     catalog_status: !rows.length ? 'empty' : skipped || catalogSource === 'sitemap_products_xml' ? 'partial' : 'available',
     skipped_products: skipped, screening_performed: Boolean(rows.length && records.length),
     products_scanned: products.length, products_for_export: listed, products_with_barcodes: coded,
+    variants_truncated_count: variantsTruncatedCount,
     product_checks: rows, next_cursor: nextCursor || null,
     has_llms_txt: llms === 'found', has_ucp_manifest: ucp === 'found',
-    llms_status: llms, ucp_status: ucp, score_breakdown: points,
-    ai_shopping_geo_score: rows.length ? Object.values(points).reduce((a, b) => a + b, 0) : 0,
+    llms_status: llms, ucp_status: ucp, score_breakdown: points, readiness,
+    ai_shopping_geo_score: verifiedPoints,
     global_recalls_checked: records.length, recall_sources: sources,
     recall_alerts_count: alerts.length, recall_alerts: alerts,
     generated_llms_txt: listed ? generateStoreLlmsTxt(domain, products) : '',
