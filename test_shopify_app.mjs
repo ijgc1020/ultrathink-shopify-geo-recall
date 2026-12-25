@@ -540,6 +540,13 @@ assert((prodNoStateRes.headers.get('set-cookie') || '').includes('Max-Age=0'));
 const prodStaleSp = signOAuthParams({ code: 'real_code', shop: 'acme.myshopify.com', state: 'st_good_999', timestamp: '1700000000' });
 assert.equal((await call(`/auth/callback?${prodStaleSp}`, { headers: { cookie: 'ut_oauth_state=acme.myshopify.com:st_good_999' } }, ENV_PROD)).status, 401);
 
+// Mutant M4 kill: far-future OAuth timestamp (> +300s skew, +600s headroom) must fail closed on /auth/callback and never auto-redirect on /app
+const futureTs = String(Math.floor(Date.now() / 1000) + 600);
+const prodFutureSp = signOAuthParams({ code: 'real_code', shop: 'acme.myshopify.com', state: 'st_good_999', timestamp: futureTs });
+assert.equal((await call(`/auth/callback?${prodFutureSp}`, { headers: { cookie: 'ut_oauth_state=acme.myshopify.com:st_good_999' } }, ENV_PROD)).status, 401);
+const futureAutoSp = signOAuthParams({ shop: 'acme.myshopify.com', timestamp: futureTs });
+assert.equal((await call(`/app?${futureAutoSp}`)).status, 200, 'Far-future timestamp hmac must not trigger OAuth redirect');
+
 const prodNoCodeSp = signOAuthParams({ shop: 'acme.myshopify.com', timestamp: String(now) });
 assert.equal((await call(`/auth/callback?${prodNoCodeSp}`, {}, ENV_PROD)).status, 400);
 
