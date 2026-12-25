@@ -70,11 +70,20 @@ assert.equal(hResp.headers.get('referrer-policy'), 'strict-origin-when-cross-ori
 assert.equal(hResp.headers.get('strict-transport-security'), 'max-age=31536000; includeSubDomains');
 assert.equal(hResp.headers.get('permissions-policy'), 'camera=(), microphone=(), geolocation=()');
 assert.equal(hResp.headers.get('x-permitted-cross-domain-policies'), 'none');
+assert.equal(hResp.headers.get('cross-origin-opener-policy'), 'same-origin');
 assert.equal(hResp.headers.get('access-control-allow-origin'), null, 'Untrusted/no-Origin API calls must not return wildcard ACAO');
 assert.equal(hResp.headers.get('vary'), 'Origin');
 const h = await hResp.json();
 assert.equal(h.status, 'ok');
-assert.equal(h.version, '1.8.7');
+assert.equal(h.version, '1.8.8');
+// Webhook 405 must emit RFC 9110 Allow: POST + COOP, while embedded /app omits COOP so Shopify Admin iframe stays intact
+const wh405 = await call('/webhooks/compliance', { method: 'GET' });
+assert.equal(wh405.status, 405);
+assert.equal(wh405.headers.get('allow'), 'POST');
+assert.equal(wh405.headers.get('cross-origin-opener-policy'), 'same-origin');
+const embResp = await call('/app?shop=demo-store.myshopify.com&embedded=1');
+assert.equal(embResp.status, 200);
+assert.equal(embResp.headers.get('cross-origin-opener-policy'), null, 'Embedded Shopify Admin iframe must not set COOP same-origin');
 assert.equal(h.domain, 'app.eurocompliancestudio.com');
 assert.equal('createProSubscription' in recallGeo, false, 'Dead createProSubscription must be removed');
 
@@ -729,4 +738,4 @@ await withMockFetch(
   },
 );
 
-console.log(`PASS Shopify GEO & Recall Shield v1.8.7: CSP+HSTS+CORS+SEO=PASS, AppBridge=PASS, ManagedPricing=PASS, JWT+AESGCM+CSRF=PASS, GDPR=200/401/405/413, GTINMatch=PASS, BillingAuth+SubMocks=PASS, StaticCache=200/304, SitemapCap=25, LiveScan=${scan.products_scanned} products, Recalls=${scan.global_recalls_checked}`);
+console.log(`PASS Shopify GEO & Recall Shield v1.8.8: CSP+HSTS+CORS+COOP+Allow405+SEO=PASS, AppBridge=PASS, ManagedPricing=PASS, JWT+AESGCM+CSRF=PASS, GDPR=200/401/405/413, GTINMatch=PASS, BillingAuth+SubMocks=PASS, StaticCache=200/304, SitemapCap=25, LiveScan=${scan.products_scanned} products, Recalls=${scan.global_recalls_checked}`);

@@ -202,6 +202,7 @@ function json(data, status = 200, extraHeaders = {}, request = null) {
     headers: {
       'content-type': 'application/json; charset=utf-8',
       'cache-control': 'no-store',
+      'cross-origin-opener-policy': 'same-origin',
       ...BASE_SEC_HEADERS,
       ...corsHeaders(request),
       ...extraHeaders,
@@ -520,6 +521,7 @@ async function handleRequest(request, env, ctx) {
       headers: {
         'content-type': 'text/plain; charset=utf-8',
         'cache-control': 'public, max-age=3600',
+        'cross-origin-opener-policy': 'same-origin',
         ...BASE_SEC_HEADERS,
       },
     });
@@ -529,6 +531,7 @@ async function handleRequest(request, env, ctx) {
       headers: {
         'content-type': 'application/xml; charset=utf-8',
         'cache-control': 'public, max-age=3600',
+        'cross-origin-opener-policy': 'same-origin',
         ...BASE_SEC_HEADERS,
       },
     });
@@ -538,6 +541,7 @@ async function handleRequest(request, env, ctx) {
       headers: {
         'content-type': 'text/markdown; charset=utf-8',
         'cache-control': 'public, max-age=3600, stale-while-revalidate=86400',
+        'cross-origin-opener-policy': 'same-origin',
         ...BASE_SEC_HEADERS,
       },
     });
@@ -547,6 +551,7 @@ async function handleRequest(request, env, ctx) {
       headers: {
         'content-type': 'application/json; charset=utf-8',
         'cache-control': 'public, max-age=3600, stale-while-revalidate=86400',
+        'cross-origin-opener-policy': 'same-origin',
         ...BASE_SEC_HEADERS,
         ...corsHeaders(request),
       },
@@ -557,6 +562,7 @@ async function handleRequest(request, env, ctx) {
       headers: {
         'content-type': 'text/plain; charset=utf-8',
         'cache-control': 'public, max-age=86400',
+        'cross-origin-opener-policy': 'same-origin',
         ...BASE_SEC_HEADERS,
       },
     });
@@ -566,6 +572,7 @@ async function handleRequest(request, env, ctx) {
       headers: {
         'content-type': 'image/svg+xml; charset=utf-8',
         'cache-control': 'public, max-age=86400, stale-while-revalidate=604800',
+        'cross-origin-opener-policy': 'same-origin',
         ...BASE_SEC_HEADERS,
       },
     });
@@ -810,7 +817,7 @@ async function handleRequest(request, env, ctx) {
       );
     }
     if (path === '/webhooks/compliance' || path.startsWith('/webhooks/') || path.startsWith('/app/webhooks/')) {
-      if (request.method !== 'POST') return respond({ error: 'Method Not Allowed' }, 405);
+      if (request.method !== 'POST') return respond({ error: 'Method Not Allowed' }, 405, { allow: 'POST' });
       const cl = Number(request.headers.get('content-length') || 0);
       if (Number.isFinite(cl) && cl > MAX_WEBHOOK_BYTES) {
         request.body?.cancel?.().catch?.(() => {});
