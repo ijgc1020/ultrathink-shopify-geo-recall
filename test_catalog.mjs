@@ -269,12 +269,12 @@ test('toast layering, mobile link targets, empty gtins fallback, auth icon, and 
   assert.equal(matched.length, 1);
   assert.equal(matched[0].match_kind, 'barcode');
   const html = await (await worker.fetch(new Request('https://app.example/'), {}, {})).text();
-  assert(html.includes('.toast {position:fixed;z-index:60;'), 'Toast must layer above sticky table headers');
-  assert(html.includes('.btn-sm,.link {min-height:44px}'), 'Mobile .link targets must be >=44px');
-  assert(html.includes('.header a,.foot a,.alert a,.pages a {display:inline-flex;align-items:center;min-height:44px}'), 'Mobile nav/footer/alert/pager links must be >=44px');
-  assert(html.includes('.toast {bottom:max(16px,env(safe-area-inset-bottom))}'), 'Mobile toast must respect safe-area-inset-bottom');
-  assert(html.includes('th,td:not(:first-child) {overflow-wrap:normal}'), 'Table headers and data cells must prevent mid-word breaks');
-  assert(html.includes("ico('globe', 'ico-xs') + 'Public storefront'"), 'Public storefront fallback must preserve globe icon');
+  assert(/\.toast\s*\{position:fixed;z-index:60;/.test(html), 'Toast must layer above sticky table headers');
+  assert(/\.btn-sm,\.link\s*\{min-height:44px\}/.test(html), 'Mobile .link targets must be >=44px');
+  assert(/\.header a,\.foot a,\.alert a,\.pages a\s*\{display:inline-flex;align-items:center;min-height:44px\}/.test(html), 'Mobile nav/footer/alert/pager links must be >=44px');
+  assert(/\.toast\s*\{bottom:max\(16px,env\(safe-area-inset-bottom\)\)\}/.test(html), 'Mobile toast must respect safe-area-inset-bottom');
+  assert(/th,td:not\(:first-child\)\s*\{overflow-wrap:normal\}/.test(html), 'Table headers and data cells must prevent mid-word breaks');
+  assert(/ico\(\s*['"]globe['"]\s*,\s*['"]ico-xs['"]\s*\)\s*\+\s*['"]Public storefront['"]/.test(html), 'Public storefront fallback must preserve globe icon');
   assert(html.includes('<symbol id="i-shield" viewBox="0 0 24 24">'), 'HTML must use inline SVG symbol sprite');
   assert(!html.includes('const ICONS ='), 'Legacy duplicated ICONS JSON map must be removed');
 });
@@ -764,7 +764,7 @@ test('top-level crash guard logs sanitized 1-line JSON and returns safe 500 JSON
     assert(!entry.includes('\n'), 'Log entry must be single-line JSON');
     const parsed = JSON.parse(entry);
     assert.equal(parsed.event, 'unhandled_worker_error');
-    assert.equal(parsed.version, '1.8.9');
+    assert.equal(parsed.version, '1.8.10');
     assert(!entry.includes('shpat_supersecret'));
     assert(!entry.includes('topsecretcookie'));
     assert(!entry.includes('secret_query'));
@@ -868,4 +868,155 @@ test('timingSafeEqualBytes hashes both inputs with SHA-256 even when lengths dif
   assert.equal(await timingSafeEqualBytes(null, new Uint8Array([1])), false);
   assert.equal(await timingSafeEqualStrings('same', 'same'), true);
   assert.equal(await timingSafeEqualStrings('short', 'much-longer-string'), false);
+});
+
+test('v1.8.10 P1-6: recall_feeds rejects 302 redirects, cf-mitigated challenge, 206/content-range L2 hits, and logs structured recall_feed_error', async (t) => {
+  const origSetTimeout = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn) => origSetTimeout(fn, 0));
+  let now = Date.parse('2026-12-25T12:00:00Z');
+  t.mock.method(Date, 'now', () => now);
+
+  // 1) Reject 302 redirect with redirect: 'manual' (zero retries) and log structured JSON error
+  {
+    const logged = [];
+    t.mock.method(console, 'error', (line) => logged.push(String(line)));
+    const seenRedirects = [];
+    let fetchCalls = 0;
+    t.mock.method(globalThis, 'fetch', async (_url, opts) => {
+      fetchCalls++;
+      seenRedirects.push(opts?.redirect);
+      return new Response('', { status: 302, headers: { location: 'https://evil.example/recalls.json' } });
+    });
+    const mod = await import('./src/recall_feeds.js?p16-redirect');
+    const snap = await mod.recallSnapshot();
+    assert.equal(fetchCalls, 2, '302 redirects must not be retried');
+    assert.deepEqual(seenRedirects, ['manual', 'manual']);
+    assert.equal(snap.degraded, true);
+    assert.equal(snap.records.length, 0);
+    assert(snap.sources.every((s) => s.available === false && s.degraded === true));
+    assert.equal(logged.length, 2);
+    for (const line of logged) {
+      const p = JSON.parse(line);
+      assert.equal(p.level, 'error');
+      assert.equal(p.event, 'recall_feed_error');
+      assert(typeof p.ts === 'string' && !Number.isNaN(Date.parse(p.ts)));
+      assert(p.source === 'FR_RAPPELCONSO' || p.source === 'US_CPSC');
+      assert.match(p.error, /302|redirect/i);
+    }
+  }
+
+  // 2) Reject cf-mitigated: challenge (even on HTTP 200 or 503 — zero retries)
+  {
+    const logged = [];
+    t.mock.method(console, 'error', (line) => logged.push(String(line)));
+    let fetchCalls = 0;
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      fetchCalls++;
+      const status = String(url).includes('economie.gouv.fr') ? 200 : 503;
+      return new Response('<html>Just a moment</html>', {
+        status,
+        headers: { 'cf-mitigated': 'challenge', 'content-type': 'text/html' },
+      });
+    });
+    const mod = await import('./src/recall_feeds.js?p16-challenge');
+    const snap = await mod.recallSnapshot();
+    assert.equal(fetchCalls, 2, 'cf-mitigated challenge must reject immediately without retrying even on 503');
+    assert.equal(snap.degraded, true);
+    assert.equal(snap.records.length, 0);
+    assert(snap.sources.every((s) => s.available === false && s.degraded === true));
+    assert.equal(logged.length, 2);
+    for (const line of logged) {
+      const p = JSON.parse(line);
+      assert.equal(p.event, 'recall_feed_error');
+      assert.match(p.error, /challenge/i);
+    }
+  }
+
+  // 3) Reject 206 L2 cache hit and 200 L2 hit with content-range header, falling through to live upstream
+  {
+    const origCaches = globalThis.caches;
+    const poisonedFr = {
+      source: 'FR_RAPPELCONSO', name: 'RappelConso', fetched_at: now, available: true,
+      rows: [{ source: 'FR_RAPPELCONSO', reference: 'POISON-206', brand: 'Poison', product: 'Bad', gtins: ['99999999'], gtin: '99999999', official_url: '', published: '' }],
+    };
+    const poisonedUs = {
+      source: 'US_CPSC', name: 'CPSC', fetched_at: now, available: true,
+      rows: [{ source: 'US_CPSC', reference: 'POISON-CR', brand: 'Poison', product: 'Bad', gtins: ['88888888'], gtin: '88888888', official_url: '', published: '' }],
+    };
+    let fr206Canceled = false;
+    let usCrCanceled = false;
+    globalThis.caches = {
+      default: {
+        async match(req) {
+          if (req.url.endsWith('/FR_RAPPELCONSO')) {
+            return new Response(new ReadableStream({
+              start(c) { c.enqueue(new TextEncoder().encode(JSON.stringify(poisonedFr))); c.close(); },
+              cancel() { fr206Canceled = true; },
+            }), { status: 206, headers: { 'content-type': 'application/json', 'content-range': 'bytes 0-50/100' } });
+          }
+          return new Response(new ReadableStream({
+            start(c) { c.enqueue(new TextEncoder().encode(JSON.stringify(poisonedUs))); c.close(); },
+            cancel() { usCrCanceled = true; },
+          }), { status: 200, headers: { 'content-type': 'application/json', 'content-range': 'bytes 0-50/100' } });
+        },
+        async put() {},
+      },
+    };
+    let upstreamCalls = 0;
+    try {
+      t.mock.method(globalThis, 'fetch', async (url) => {
+        upstreamCalls++;
+        if (String(url).includes('economie.gouv.fr')) return mockResponse({ results: [recent] });
+        return mockResponse([{ RecallNumber: '26-999', RecallDate: '2026-12-20T00:00:00', Title: 'Fresh US', ProductUPCs: [{ UPC: '012345678905' }], Products: [], Manufacturers: [] }]);
+      });
+      const mod = await import('./src/recall_feeds.js?p16-l2-206');
+      const snap = await mod.recallSnapshot();
+      assert.equal(upstreamCalls, 2, 'Poisoned 206 and content-range L2 hits must fall through to upstream');
+      assert.equal(fr206Canceled, true);
+      assert.equal(usCrCanceled, true);
+      assert.equal(snap.degraded, false);
+      assert.equal(snap.records.some((r) => r.reference === 'POISON-206' || r.reference === 'POISON-CR'), false);
+      assert.equal(snap.records.some((r) => r.reference === recent.numero_fiche), true);
+      assert.equal(snap.records.some((r) => r.reference === '26-999'), true);
+    } finally {
+      globalThis.caches = origCaches;
+    }
+  }
+
+  // 4) Network error & parse error emit structured recall_feed_error JSON while preserving valid stale fallback
+  {
+    const logged = [];
+    t.mock.method(console, 'error', (line) => logged.push(String(line)));
+    const mod = await import('./src/recall_feeds.js?p16-stale-log');
+    t.mock.method(globalThis, 'fetch', async (url) => (String(url).includes('economie.gouv.fr') ? mockResponse({ results: [recent] }) : unavailable()));
+    const seeded = await mod.recallSnapshot();
+    assert.equal(seeded.sources[0].available, true);
+    assert.equal(seeded.sources[0].degraded, false);
+
+    logged.length = 0;
+    now += 360_000;
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      if (String(url).includes('economie.gouv.fr')) throw new TypeError('socket hang up ' + 'x'.repeat(200));
+      return new Response('{broken-json', { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+    const degradedSnap = await mod.recallSnapshot();
+    assert.equal(degradedSnap.degraded, true);
+    assert.equal(degradedSnap.sources[0].available, true, 'Valid stale L1 cache must still be served on network error');
+    assert.equal(degradedSnap.sources[0].stale, true);
+    assert.equal(degradedSnap.sources[0].degraded, true);
+    assert.equal(degradedSnap.sources[1].available, false);
+    assert.equal(degradedSnap.sources[1].degraded, true);
+    assert.equal(logged.length, 2);
+    const bySrc = Object.fromEntries(logged.map((line) => {
+      assert(!line.includes('\n'));
+      const p = JSON.parse(line);
+      assert.equal(p.level, 'error');
+      assert.equal(p.event, 'recall_feed_error');
+      assert(p.error.length > 0 && p.error.length <= 140);
+      return [p.source, p];
+    }));
+    assert.match(bySrc.FR_RAPPELCONSO.error, /socket hang up/);
+    assert.equal(bySrc.FR_RAPPELCONSO.error.length, 140);
+    assert.ok(bySrc.US_CPSC.error.length > 0);
+  }
 });

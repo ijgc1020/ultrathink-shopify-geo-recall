@@ -139,7 +139,7 @@ assert.equal(hResp.headers.get('access-control-allow-origin'), null, 'Untrusted/
 assert.equal(hResp.headers.get('vary'), 'Origin');
 const h = await hResp.json();
 assert.equal(h.status, 'ok');
-assert.equal(h.version, '1.8.9');
+assert.equal(h.version, '1.8.10');
 // Webhook 405 must emit RFC 9110 Allow: POST + COOP, while embedded /app omits COOP so Shopify Admin iframe stays intact
 const wh405 = await call('/webhooks/compliance', { method: 'GET' });
 assert.equal(wh405.status, 405);
@@ -242,9 +242,9 @@ for (const noindexPath of ['/app', '/app/settings', '/?shop=acme.myshopify.com',
   assert(nh.includes('<meta name="robots" content="noindex, nofollow" />'), `Expected noindex meta on ${noindexPath}`);
 }
 assert((await (await call('/app')).text()).includes('cdn.shopify.com/shopifycloud/app-bridge.js'), 'Application URL /app must keep App Bridge script');
-assert(html.includes("await fetch('/api/session-check')"));
+assert(/await fetch\(['"]\/api\/session-check['"]\)/.test(html));
 assert(html.includes('https://eurocompliancestudio.com/privacy'));
-assert(html.includes('(!r.ok || !d?.authenticated) && headers.Authorization'));
+assert(/\.Authorization\b/.test(html) && html.includes('/api/billing/status?shop='));
 assert(html.includes('URL.revokeObjectURL'));
 assert(html.includes('authenticatedShop'));
 const inlineScripts = [...html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)]
@@ -266,7 +266,7 @@ for (const id of referencedIds) {
 // Design craft, accessibility, OKLCH, responsive mobile 2x2 KPI, and SVG identity invariants
 assert(html.includes('<a class="skip" href="#main">Skip to catalog scanner</a>') && html.includes('<main id="main">'), 'Expected WCAG 2.4.1 skip link and main landmark');
 assert(html.includes('aria-describedby="shopHint shopErr"') && html.includes('<div id="shopErr" class="err-msg" role="alert"></div>'), 'Expected WCAG 3.3.1 persistent inline #shopErr alert');
-assert(html.includes('.header a,.foot a {display:inline-flex;align-items:center;min-height:36px;'), 'Expected WCAG 2.5.8 global 36px link targets');
+assert(/\.header a,\.foot a\s*\{display:inline-flex;align-items:center;min-height:36px;/.test(html), 'Expected WCAG 2.5.8 global 36px link targets');
 assert(html.includes('<label for="shop"'), 'Expected explicit <label for="shop">');
 assert(html.includes('tabular-nums'), 'Expected font-variant-numeric: tabular-nums');
 assert(html.includes('prefers-reduced-motion'), 'Expected @media (prefers-reduced-motion: reduce)');
@@ -376,6 +376,45 @@ assert.equal(mockEls.cardPro.classList.set.has('active'), true);
 assert.equal(mockEls.cardFree.classList.set.has('active'), false);
 assert(mockEls.planPill.innerHTML.includes('Pro Plan ($14.00/mo)'));
 assert(mockEls.upgradeTopBtn.innerHTML.includes('Manage Pro plan'));
+
+// Verify refreshBillingStatus() retries once with a fresh App Bridge Bearer token on 401/unauthenticated first attempt
+{
+  let billingCalls = 0;
+  let tokenCalls = 0;
+  const retryEls = {
+    shop: makeMockEl({ value: 'acme.myshopify.com' }),
+    shopErr: makeMockEl({ textContent: '' }),
+    scanBtn: makeMockEl(),
+    out: makeMockEl(),
+    toast: makeMockEl(),
+    upgradeTopBtn: makeMockEl(),
+    managePlansLink: makeMockEl(),
+    btnChooseFree: makeMockEl(),
+    btnChoosePro: makeMockEl(),
+    planPill: makeMockEl(),
+    cardFree: makeMockEl(),
+    cardPro: makeMockEl(),
+    freeBadge: makeMockEl(),
+    proBadge: makeMockEl(),
+  };
+  const retryClient = new Function('document', 'window', 'fetch', 'setTimeout', 'clearTimeout', `${scriptSrc}\nreturn { refreshBillingStatus };`)(
+    { getElementById: (id) => retryEls[id] || null },
+    { addEventListener() {}, shopify: { idToken: async () => `tok_${++tokenCalls}` } },
+    async (_u, opts) => {
+      billingCalls++;
+      if (billingCalls === 1) {
+        assert.equal(opts?.headers?.Authorization, 'Bearer tok_1');
+        return { ok: false, status: 401, json: async () => ({ authenticated: false }) };
+      }
+      assert.equal(opts?.headers?.Authorization, 'Bearer tok_2');
+      return { ok: true, status: 200, json: async () => ({ authenticated: true, shop: 'acme.myshopify.com', is_pro: false }) };
+    },
+    () => 1,
+    () => {},
+  );
+  assert.equal(await retryClient.refreshBillingStatus(), true);
+  assert.equal(billingCalls, 2, 'refreshBillingStatus must retry once with a fresh Authorization token');
+}
 
 mockScanPayload = {
   ok: true,
@@ -534,10 +573,15 @@ const validPayload = { aud: API_KEY, dest: 'https://acme.myshopify.com', iss: 'h
 const validJwt = signTestJwt(validPayload);
 const parsedJwt = await verifySessionTokenJwt(validJwt, API_KEY, SECRET, now);
 assert.equal(parsedJwt?.shop, 'acme.myshopify.com');
-// Trimmed apiKey + 10s clock skew positive controls
+// Trimmed apiKey + exact CLOCK_SKEW_SEC = 10 boundary tests (Mutant #7)
 assert.equal((await verifySessionTokenJwtDetailed(validJwt, `  ${API_KEY}  `, SECRET, now)).ok, true);
 assert.equal((await verifySessionTokenJwtDetailed(signTestJwt({ ...validPayload, nbf: now + 8 }), API_KEY, SECRET, now)).ok, true);
+assert.equal((await verifySessionTokenJwtDetailed(signTestJwt({ ...validPayload, nbf: now + 10 }), API_KEY, SECRET, now)).ok, true);
+assert.equal((await verifySessionTokenJwtDetailed(signTestJwt({ ...validPayload, nbf: now + 11 }), API_KEY, SECRET, now)).reason, 'not_yet_valid');
 assert.equal((await verifySessionTokenJwtDetailed(signTestJwt({ ...validPayload, exp: now - 8 }), API_KEY, SECRET, now)).ok, true);
+assert.equal((await verifySessionTokenJwtDetailed(signTestJwt({ ...validPayload, exp: now - 9 }), API_KEY, SECRET, now)).ok, true);
+assert.equal((await verifySessionTokenJwtDetailed(signTestJwt({ ...validPayload, exp: now - 10 }), API_KEY, SECRET, now)).reason, 'expired');
+assert.equal((await verifySessionTokenJwtDetailed(signTestJwt({ ...validPayload, exp: now - 11 }), API_KEY, SECRET, now)).reason, 'expired');
 // Negative controls
 assert.equal(await verifySessionTokenJwt(validJwt + 'x', API_KEY, SECRET, now), null);
 assert.equal(await verifySessionTokenJwt(signTestJwt({ ...validPayload, aud: 'other' }), API_KEY, SECRET, now), null);
@@ -581,6 +625,19 @@ const validTrapSp = signOAuthParams({ shop: 'acme.myshopify.com', timestamp: Str
 assert.equal((await call(`/app?${validTrapSp}`, { headers: { cookie: `ut_shopify_sess=${encodeURIComponent(otherShopCookie)}` } })).status, 302);
 assert.equal((await call(`/app?${validTrapSp}`, { headers: { cookie: `ut_shopify_sess=${encodeURIComponent(staleCookie)}` } })).status, 302);
 assert.equal((await call(`/app?${validTrapSp}`, { headers: { cookie: `ut_shopify_sess=${encodeURIComponent(sealed)}` } })).status, 200);
+// Exact cookie freshness boundary (Mutant #7): reqTs === opened.iat + 5 preserves session, reqTs === opened.iat + 6 triggers OAuth re-auth
+const exactEdgeKeepCookie = await sealTokenCookie({ shop: 'acme.myshopify.com', accessToken: 'shpat_edge5', iat: now - 5, exp: now + 600 }, SECRET);
+const exactEdgeReauthCookie = await sealTokenCookie({ shop: 'acme.myshopify.com', accessToken: 'shpat_edge6', iat: now - 6, exp: now + 600 }, SECRET);
+for (const entryPath of ['/', '/app']) {
+  const keepRes = await call(`${entryPath}?${validTrapSp}`, { headers: { cookie: `ut_shopify_sess=${encodeURIComponent(exactEdgeKeepCookie)}` } });
+  assert.equal(keepRes.status, 200, `${entryPath}: reqTs === opened.iat + 5 must preserve session`);
+  assert.equal(keepRes.headers.get('location'), null);
+  assert.equal(keepRes.headers.get('set-cookie'), null);
+  const reauthRes = await call(`${entryPath}?${validTrapSp}`, { headers: { cookie: `ut_shopify_sess=${encodeURIComponent(exactEdgeReauthCookie)}` } });
+  assert.equal(reauthRes.status, 302, `${entryPath}: reqTs === opened.iat + 6 must trigger OAuth re-auth`);
+  assert.match(reauthRes.headers.get('location') || '', /^https:\/\/acme\.myshopify\.com\/admin\/oauth\/authorize\?/);
+  assert.match(reauthRes.headers.get('set-cookie') || '', /ut_oauth_state=/);
+}
 const forgedOnValidSess = await call(`/?shop=acme.myshopify.com&hmac=forged1234&timestamp=${now + 999}`, {
   headers: { cookie: `ut_shopify_sess=${encodeURIComponent(sealed)}` },
 });
@@ -811,6 +868,50 @@ assert.equal(demoHead.headers.get('strict-transport-security'), 'max-age=3153600
   }
 }
 
+// Mutant #8: /proof-billing.png & /demo.mp4 with omitted Content-Length or Content-Length > maxCacheBytes must NEVER call caches.default.put
+{
+  const origCaches = globalThis.caches;
+  let putCalls = 0;
+  globalThis.caches = {
+    default: {
+      async match() { return undefined; },
+      async put() { putCalls++; },
+    },
+  };
+  try {
+    for (const assetPath of ['/proof-billing.png', '/demo.mp4']) {
+      for (const headers of [{}, { 'content-length': '10000000' }, { 'content-length': '0' }]) {
+        putCalls = 0;
+        const waitPromises = [];
+        await withMockFetch(
+          async () => new Response('stream-payload', { status: 200, headers }),
+          async () => {
+            const r = await call(assetPath, { method: 'GET' }, ENV, { waitUntil: (p) => waitPromises.push(p) });
+            assert.equal(r.status, 200);
+            assert.equal(await r.text(), 'stream-payload');
+            await Promise.all(waitPromises);
+            assert.equal(putCalls, 0, `${assetPath} with headers=${JSON.stringify(headers)} must NOT call caches.default.put`);
+          },
+        );
+      }
+      // Positive control: valid small explicit Content-Length IS cached
+      putCalls = 0;
+      const waitPromises = [];
+      await withMockFetch(
+        async () => new Response('ok12', { status: 200, headers: { 'content-length': '4' } }),
+        async () => {
+          const r = await call(assetPath, { method: 'GET' }, ENV, { waitUntil: (p) => waitPromises.push(p) });
+          assert.equal(r.status, 200);
+          await Promise.all(waitPromises);
+          assert.equal(putCalls, 1, `${assetPath} with valid explicit content-length: 4 must populate caches.default`);
+        },
+      );
+    }
+  } finally {
+    globalThis.caches = origCaches;
+  }
+}
+
 // Live Storefront Scan (colourpop.com + live FR RappelConso & US CPSC recalls) + isolate recall cache hit check
 const scan = await (await call('/api/scan?shop=colourpop.com')).json();
 assert(scan.products_scanned >= 5, `Expected live Shopify products, got ${scan.products_scanned}`);
@@ -841,4 +942,4 @@ await withMockFetch(
   },
 );
 
-console.log(`PASS Shopify GEO & Recall Shield v1.8.9 (${LIVE_NETWORK ? 'LIVE' : 'OFFLINE'}): CSP+HSTS+CORS+COOP+Allow405+SEO=PASS, AppBridge=PASS, ManagedPricing=PASS, JWT+AESGCM+CSRF=PASS, GDPR=200/401/405/413, GTINMatch=PASS, BillingAuth+SubMocks=PASS, StaticCache=200/304, SitemapCap=25, StoreScan=${scan.products_scanned} products, Recalls=${scan.global_recalls_checked}`);
+console.log(`PASS Shopify GEO & Recall Shield v1.8.10 (${LIVE_NETWORK ? 'LIVE' : 'OFFLINE'}): CSP+HSTS+CORS+COOP+Allow405+SEO=PASS, AppBridge=PASS, ManagedPricing=PASS, JWT+AESGCM+CSRF=PASS, GDPR=200/401/405/413, GTINMatch=PASS, BillingAuth+SubMocks=PASS, StaticCache=200/304, SitemapCap=25, StoreScan=${scan.products_scanned} products, Recalls=${scan.global_recalls_checked}`);

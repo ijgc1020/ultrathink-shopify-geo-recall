@@ -1,3 +1,4 @@
+import { readBoundedJson } from './bounded_read.js';
 import { createRecallMatcher } from './recall_matcher.js';
 
 const matcher = createRecallMatcher();
@@ -29,6 +30,7 @@ async function fetchFeedWithRetry(url) {
     try {
       response = await fetch(url, {
         headers: { accept: 'application/json', 'user-agent': 'UltrathinkShopifyApp/2.0' },
+        redirect: 'manual',
         signal: AbortSignal.timeout(TIMEOUT_MS),
       });
     } catch (err) {
@@ -37,6 +39,15 @@ async function fetchFeedWithRetry(url) {
         continue;
       }
       throw err;
+    }
+    const cfMitigated = String(response.headers?.get?.('cf-mitigated') || '').trim().toLowerCase();
+    if (cfMitigated === 'challenge') {
+      response.body?.cancel?.().catch?.(() => {});
+      throw new Error('Recall feed blocked by challenge');
+    }
+    if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+      response.body?.cancel?.().catch?.(() => {});
+      throw new Error(`Recall feed redirect rejected (${response.status || 'opaque'})`);
     }
     if (RETRYABLE_FEED_STATUSES.has(response.status) && attempt === 0) {
       const waitMs = jitteredDelayMs(response.headers?.get?.('retry-after'), 80);
@@ -50,45 +61,9 @@ async function fetchFeedWithRetry(url) {
 }
 
 const MAX_FEED_BYTES = 2 * 1024 * 1024;
-const FEED_DEC = new TextDecoder();
-const FEED_ENC = new TextEncoder();
 
 async function readBoundedFeedJson(response, maxBytes = MAX_FEED_BYTES) {
-  const cl = Number(response.headers?.get?.('content-length') || 0);
-  if (Number.isFinite(cl) && cl > maxBytes) {
-    response.body?.cancel?.().catch?.(() => {});
-    throw new Error('Recall feed exceeds byte cap');
-  }
-  if (!response.body || typeof response.body.getReader !== 'function') {
-    const txt = await response.text();
-    if (FEED_ENC.encode(txt).byteLength > maxBytes) throw new Error('Recall feed exceeds byte cap');
-    return JSON.parse(txt);
-  }
-  const reader = response.body.getReader();
-  const chunks = [];
-  let total = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value?.byteLength) continue;
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new Error('Recall feed exceeds byte cap');
-      }
-      chunks.push(value);
-    }
-  } catch (err) {
-    await reader.cancel().catch(() => {});
-    throw err;
-  } finally {
-    reader.releaseLock?.();
-  }
-  const merged = new Uint8Array(total);
-  let off = 0;
-  for (const c of chunks) { merged.set(c, off); off += c.byteLength; }
-  return JSON.parse(FEED_DEC.decode(merged));
+  return readBoundedJson(response, maxBytes, 'Recall feed exceeds byte cap');
 }
 
 function invalidRow(value) {
@@ -179,19 +154,23 @@ async function readFeed(feed, ctx) {
   const key = new Request('https://app.eurocompliancestudio.com/__edge_cache/recalls-v4/' + feed.source);
   if (cache) {
     try {
-      const item = await cache.match(key);
-      const stored = item && await item.json();
-      if (stored?.source === feed.source && Array.isArray(stored.rows)) {
-        const age = now - stored.fetched_at;
-        if (age < EDGE_TTL_SEC * 1000) {
-          return remember({
-            source: stored.source, name: stored.name || feed.name, fetched_at: stored.fetched_at,
-            available: true, rows: stored.rows, next_check_at: now + MEMORY_TTL_MS,
-          });
+      const hit = await cache.match(key);
+      if (hit && hit.status === 200 && !hit.headers.has('content-range')) {
+        const stored = await hit.json();
+        if (stored?.source === feed.source && Array.isArray(stored.rows)) {
+          const age = now - stored.fetched_at;
+          if (age < EDGE_TTL_SEC * 1000) {
+            return remember({
+              source: stored.source, name: stored.name || feed.name, fetched_at: stored.fetched_at,
+              available: true, degraded: false, rows: stored.rows, next_check_at: now + MEMORY_TTL_MS,
+            });
+          }
+          if (stored.rows.length && age <= STALE_IF_ERROR_MS) {
+            l2Fallback = stored;
+          }
         }
-        if (stored.rows.length && age <= STALE_IF_ERROR_MS) {
-          l2Fallback = stored;
-        }
+      } else if (hit) {
+        hit.body?.cancel?.().catch?.(() => {});
       }
     } catch { /* A cache miss must fall through to the source. */ }
   }
@@ -208,6 +187,7 @@ async function readFeed(feed, ctx) {
         fetched_at: staleFallback.fetched_at,
         available: true,
         stale: true,
+        degraded: true,
         rows: staleFallback.rows,
         next_check_at: now + RETRY_MS,
       });
@@ -217,6 +197,7 @@ async function readFeed(feed, ctx) {
       name: feed.name,
       fetched_at: now,
       available: false,
+      degraded: true,
       rows: [],
       next_check_at: now + RETRY_MS,
     });
@@ -227,19 +208,36 @@ async function readFeed(feed, ctx) {
     name: feed.name,
     fetched_at: now,
     available: false,
+    degraded: false,
     rows: [],
     next_check_at: now + MEMORY_TTL_MS,
   };
   try {
     const response = await fetchFeedWithRetry(feed.url(now));
-    if (!response || response.status !== 200 || response.headers.has('content-range')) {
+    const cfMitigated = String(response?.headers?.get?.('cf-mitigated') || '').trim().toLowerCase();
+    if (!response || response.status !== 200 || response.headers?.has?.('content-range') || cfMitigated === 'challenge') {
       response?.body?.cancel?.().catch?.(() => {});
-      return fallbackOrEmpty();
+      throw new Error(
+        cfMitigated === 'challenge'
+          ? 'Recall feed blocked by challenge'
+          : response?.headers?.has?.('content-range')
+            ? 'Recall feed partial response rejected'
+            : `Recall feed HTTP ${response?.status ?? 'empty'}`,
+      );
     }
     const rows = feed.parse(await readBoundedFeedJson(response), now, feed.limit);
     snapshot.rows = rows.filter((record) => record.gtins.length || matcher.usableBrand(record.brand)).slice(0, feed.limit);
     snapshot.available = true;
-  } catch {
+    snapshot.degraded = false;
+  } catch (err) {
+    const source = feed.source;
+    console.error(JSON.stringify({
+      ts: new Date().toISOString(),
+      level: 'error',
+      event: 'recall_feed_error',
+      source,
+      error: String(err?.message || err).slice(0, 140),
+    }));
     return fallbackOrEmpty();
   }
 
@@ -257,6 +255,7 @@ async function readFeed(feed, ctx) {
 export async function recallSnapshot(ctx) {
   const snapshots = await Promise.all(feeds.map((feed) => readFeed(feed, ctx)));
   return {
+    degraded: snapshots.some((s) => Boolean(s.degraded)),
     sources: snapshots.map(({ rows, next_check_at: _nc, ...info }) => ({
       ...info, notices: rows.length, with_barcodes: rows.filter((r) => r.gtins.length).length,
     })),

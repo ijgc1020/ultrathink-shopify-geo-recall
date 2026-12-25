@@ -22,11 +22,13 @@ jobs:
           set -euo pipefail
           HEALTH="$(curl -fsS --max-time 20 https://app.eurocompliancestudio.com/health)"
           echo "$HEALTH"
-          node -e "const d = JSON.parse(process.argv[1]); if (d.status !== 'ok' || !d.version) process.exit(1);" "$HEALTH"
+          node -e "const d = JSON.parse(process.argv[1]); if (d.status !== 'ok' || !d.version || d.secret_configured !== true) process.exit(1);" "$HEALTH"
           LLMS_HDRS="$(curl -fsSI --max-time 20 https://app.eurocompliancestudio.com/llms.txt)"
-          printf '%s\n' "$LLMS_HDRS" | head -n 5
+          head -n 5 <<< "$LLMS_HDRS"
+          grep -qi '^content-type:.*text/' <<< "$LLMS_HDRS"
           UCP_HDRS="$(curl -fsSI --max-time 20 https://app.eurocompliancestudio.com/.well-known/ucp)"
-          printf '%s\n' "$UCP_HDRS" | head -n 5
+          head -n 5 <<< "$UCP_HDRS"
+          grep -qi '^content-type:.*application/json' <<< "$UCP_HDRS"
       - name: Verify live edge storefront scan
         run: |
           set -euo pipefail

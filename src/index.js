@@ -1,4 +1,5 @@
 import pkg from '../package.json' with { type: 'json' };
+import { readBoundedBytes } from './bounded_read.js';
 import { recallSnapshot } from './recall_feeds.js';
 import { renderAppHtml } from './app_view.js';
 /** Ultrathink GEO & Recall Shield — Production Cloudflare Worker Shopify App (0% Rev Share <$1M). */
@@ -289,8 +290,11 @@ export function parseByteRange(header, total) {
   return { start, end };
 }
 
+const BYTES_RANGE_SYNTAX_RE = /^bytes=(?:\d+-\d*|-\d+)(?:\s*,\s*(?:\d+-\d*|-\d+))*$/i;
+
 async function proxyStaticAsset(request, ctx, cfg) {
   const range = request.headers.get('range');
+  const validRangeSyntax = Boolean(range && BYTES_RANGE_SYNTAX_RE.test(range.trim()));
   const inm = request.headers.get('if-none-match');
   const edgeCache = typeof caches !== 'undefined' && caches?.default ? caches.default : null;
   const cacheKey = edgeCache ? new Request(cfg.cacheUrl, { method: 'GET' }) : null;
@@ -367,7 +371,7 @@ async function proxyStaticAsset(request, ctx, cfg) {
 
   const warmColdRange = Boolean(
     edgeCache && cacheKey && cfg.acceptRanges && cfg.maxCacheBytes &&
-    request.method === 'GET' && range && !range.includes(','),
+    request.method === 'GET' && validRangeSyntax && !range.includes(','),
   );
 
   let upstream;
@@ -425,7 +429,6 @@ async function proxyStaticAsset(request, ctx, cfg) {
       try {
         const fallback = await fetchUpstream(true, false);
         upstream = fallback.resp;
-        if (fallback.timer) clearTimeout(fallback.timer);
       } catch {
         return json({ error: cfg.errorMessage }, cfg.fallbackStatus, cfg.extraHeaders || {}, request);
       }
@@ -469,8 +472,10 @@ async function proxyStaticAsset(request, ctx, cfg) {
     clearBodyTimer();
     const matched304 = !range && upstream.status === 200 && etagMatches(inm, headers.get('etag'));
     const fullResp = new Response(request.method === 'HEAD' ? null : upstream.body, { status: upstream.status, headers });
-    const fullCl = Number(headers.get('content-length') || 0);
-    const fitsCache = !cfg.maxCacheBytes || !Number.isFinite(fullCl) || fullCl <= cfg.maxCacheBytes;
+    const maxCacheBytes = cfg.maxCacheBytes ?? MAX_VIDEO_CACHE_BYTES;
+    const rawCl = fullResp.headers.get('content-length');
+    const fullCl = rawCl !== null && /^\d+$/.test(rawCl.trim()) ? Number(rawCl) : NaN;
+    const fitsCache = Number.isFinite(fullCl) && fullCl > 0 && fullCl <= maxCacheBytes;
     if (edgeCache && cacheKey && request.method === 'GET' && !range && upstream.status === 200 && fitsCache) {
       const putPromise = Promise.resolve().then(() => edgeCache.put(cacheKey, matched304 ? fullResp : fullResp.clone())).catch(() => {});
       if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(putPromise);
@@ -571,41 +576,6 @@ async function renderAppHtmlEntry(clientId, defaultShop = '', managedPricingUrl 
     APP_HTML_MEMO.set(key, entry);
   }
   return entry;
-}
-
-async function readBoundedBytes(request, maxBytes) {
-  if (!request.body || typeof request.body.getReader !== 'function') {
-    const buf = new Uint8Array(await request.arrayBuffer());
-    return buf.byteLength > maxBytes ? null : buf;
-  }
-  const reader = request.body.getReader();
-  const chunks = [];
-  let received = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value?.byteLength) continue;
-      received += value.byteLength;
-      if (received > maxBytes) {
-        await reader.cancel().catch(() => {});
-        return null;
-      }
-      chunks.push(value);
-    }
-  } catch (err) {
-    await reader.cancel().catch(() => {});
-    throw err;
-  } finally {
-    reader.releaseLock?.();
-  }
-  const merged = new Uint8Array(received);
-  let offset = 0;
-  for (const chunk of chunks) {
-    merged.set(chunk, offset);
-    offset += chunk.byteLength;
-  }
-  return merged;
 }
 
 async function handleRequest(request, env, ctx) {
@@ -757,6 +727,7 @@ async function handleRequest(request, env, ctx) {
         contentType: 'image/png',
         cacheControl: 'public, max-age=3600, stale-while-revalidate=86400',
         acceptRanges: false,
+        maxCacheBytes: MAX_VIDEO_CACHE_BYTES,
         contentDisposition: '',
         fallbackStatus: 404,
         errorMessage: 'Proof image unavailable',
@@ -913,7 +884,10 @@ async function handleRequest(request, env, ctx) {
       } else {
         const reqOrigin = request.headers.get('origin');
         const fetchSite = (request.headers.get('sec-fetch-site') || '').trim().toLowerCase();
-        if ((reqOrigin && !ALLOWED_CORS_ORIGINS.has(reqOrigin)) || fetchSite === 'cross-site') {
+        if (
+          (reqOrigin && !ALLOWED_CORS_ORIGINS.has(reqOrigin)) ||
+          (fetchSite && fetchSite !== 'same-origin' && fetchSite !== 'none')
+        ) {
           return respond({ error: 'Cross-origin cookie request rejected' }, 403);
         }
         const sealed = readCookie(request.headers.get('cookie') || '', SESSION_COOKIE_NAME);

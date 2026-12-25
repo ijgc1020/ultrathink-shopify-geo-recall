@@ -79,25 +79,19 @@ function sampleScan() {
   }), scanned_at: null, sample: true };
 }
 
-function trimScript(src) {
-  return src.split('\n').map((line) => line.trim()).filter(Boolean).join('\n');
-}
-
 const LABEL_ART = labelArt();
 const DEMO_JSON = safeInlineJson(sampleScan());
-const CSV_SCRIPT = trimScript(`const csvMatcher = (${createRecallMatcher.toString()})();\n${merchantCsvClient}`);
-const APP_CLIENT = trimScript(appClient);
+const CSV_SCRIPT = `const csvMatcher=(${createRecallMatcher.toString()})();\n${merchantCsvClient}`;
 
-const csvPanel = `
-      <details id="csvReview">
-        <summary>Check a Shopify CSV on this device</summary>
-        <div>
-          <p>Choose a UTF-8 product export with Title and Handle or URL handle columns. Include vendor, barcode and SKU for better matching.</p>
-          <p class="small">Your file stays in this tab. We download a public sample of recall notices to compare the first 25 products and up to 10 coded variants each. No store login required.</p>
-          <input type="file" accept=".csv,text/csv" hidden id="localProducts" onchange="checkLocalCsv(this)" />
-          <button type="button" class="btn btn-sm" id="chooseCsv" onclick="document.getElementById('localProducts').click()">Choose CSV and check locally · 2 MB max</button>
-        </div>
-      </details>`;
+const PAGE_TITLE = 'GEO &amp; Recall Shield for Shopify · Ultrathink Labs';
+const PAGE_DESC = 'Check Shopify product data against a sample of French and US recall notices. Review product listings and download an llms.txt draft.';
+
+const csvPanel = `<details id="csvReview"><summary>Check a Shopify CSV on this device</summary><div>`
+  + `<p>Choose a UTF-8 product export with Title and Handle or URL handle columns. Include vendor, barcode and SKU for better matching.</p>`
+  + `<p class="small">Your file stays in this tab. We download a public sample of recall notices to compare the first 25 products and up to 10 coded variants each. No store login required.</p>`
+  + `<input type="file" accept=".csv,text/csv" hidden id="localProducts" onchange="checkLocalCsv(this)" />`
+  + `<button type="button" class="btn btn-sm" id="chooseCsv" onclick="document.getElementById('localProducts').click()">Choose CSV and check locally · 2 MB max</button>`
+  + `</div></details>`;
 
 export function renderAppHtml(clientId, defaultShop, pricingUrl, appHandle, includeAppBridge = true, noindex = false) {
   const safeAppHandle = String(appHandle || DEFAULT_APP_HANDLE).trim().replace(/[^a-z0-9-]/gi, '') || DEFAULT_APP_HANDLE;
@@ -109,7 +103,7 @@ export function renderAppHtml(clientId, defaultShop, pricingUrl, appHandle, incl
   const safeListingHref = escAttr(listingUrl);
   const isPublicStandalone = !includeAppBridge;
   const heroInstallCta = isPublicStandalone
-    ? `\n        <div class="row hero-actions" id="heroInstallCta"><a id="installHeroBtn" class="btn primary" href="${safeListingHref}" target="_blank" rel="noopener noreferrer">${uiIcon('shield')}Install Free on Shopify App Store ${uiIcon('external','ico-xs')}</a><a class="btn" href="#scanForm">${uiIcon('scan')}Free public catalog scan</a></div>`
+    ? `<div class="row hero-actions" id="heroInstallCta"><a id="installHeroBtn" class="btn primary" href="${safeListingHref}" target="_blank" rel="noopener noreferrer">${uiIcon('shield')}Install Free on Shopify App Store ${uiIcon('external','ico-xs')}</a><a class="btn" href="#scanForm">${uiIcon('scan')}Free public catalog scan</a></div>`
     : '';
   const planActionHref = isPublicStandalone ? safeListingHref : safePricingHref;
   const planLinkAttrs = isPublicStandalone ? 'target="_blank" rel="noopener noreferrer"' : 'target="_top"';
@@ -120,7 +114,7 @@ export function renderAppHtml(clientId, defaultShop, pricingUrl, appHandle, incl
   const chooseFreeLabel = isPublicStandalone ? 'Install Free Starter' : 'Switch / Downgrade to Free';
   const chooseProLabel = isPublicStandalone ? 'Install &amp; Start 7-day Pro Trial · $14/mo' : 'Upgrade to Pro · $14/mo';
   const directInstallRow = isPublicStandalone
-    ? `\n      <div class="row billing-direct" id="directInstallRow"><span>Have a <code>.myshopify.com</code> domain?</span><button type="button" class="link" id="directInstallBtn" onclick="openInstallDialog()">Install directly via Shopify OAuth ${uiIcon('arrow','ico-xs')}</button></div>`
+    ? `<div class="row billing-direct" id="directInstallRow"><span>Have a <code>.myshopify.com</code> domain?</span><button type="button" class="link" id="directInstallBtn" onclick="openInstallDialog()">Install directly via Shopify OAuth ${uiIcon('arrow','ico-xs')}</button></div>`
     : '';
   const dialogTitle = isPublicStandalone ? 'Install on your Shopify store' : 'Choose your Shopify store';
   const dialogHelp = isPublicStandalone
@@ -128,131 +122,83 @@ export function renderAppHtml(clientId, defaultShop, pricingUrl, appHandle, incl
     : 'Enter the original Shopify domain for the store where you installed this app. You’ll review plans in Shopify Admin.';
   const dialogSubmitLabel = isPublicStandalone ? 'Install via Shopify' : 'Open plans';
   const dialogAlt = isPublicStandalone
-    ? `\n  <div class="dialog-alt"><a class="link" href="${safeListingHref}" target="_blank" rel="noopener noreferrer">Or install from the Shopify App Store ${uiIcon('external','ico-xs')}</a></div>`
+    ? `<div class="dialog-alt"><a class="link" href="${safeListingHref}" target="_blank" rel="noopener noreferrer">Or install from the Shopify App Store ${uiIcon('external','ico-xs')}</a></div>`
     : '';
-  const appBridgeTag = includeAppBridge ? '\n  <script src="https://cdn.shopify.com/shopifycloud/app-bridge.js"></script>' : '';
+  const appBridgeTag = includeAppBridge ? '<script src="https://cdn.shopify.com/shopifycloud/app-bridge.js"></script>' : '';
   const seoMeta = noindex
-    ? '\n  <meta name="robots" content="noindex, nofollow" />'
-    : [
-      '\n  <link rel="canonical" href="https://app.eurocompliancestudio.com/" />',
-      '  <meta property="og:type" content="website" />',
-      '  <meta property="og:site_name" content="Ultrathink Labs" />',
-      '  <meta property="og:title" content="GEO &amp; Recall Shield for Shopify · Ultrathink Labs" />',
-      '  <meta property="og:description" content="Check Shopify product data against a sample of French and US recall notices. Review product listings and download an llms.txt draft." />',
-      '  <meta property="og:url" content="https://app.eurocompliancestudio.com/" />',
-      '  <meta name="twitter:card" content="summary" />',
-      '  <meta name="twitter:title" content="GEO &amp; Recall Shield for Shopify · Ultrathink Labs" />',
-      '  <meta name="twitter:description" content="Check Shopify product data against a sample of French and US recall notices. Review product listings and download an llms.txt draft." />',
-    ].join('\n');
-  return `<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
-  <meta name="shopify-api-key" content="${safeClientId}" />${appBridgeTag}
-  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23101615'/%3E%3Cpath d='M16 5.5 25 9.2v6.6c0 5.4-3.8 9.6-9 10.7-5.2-1.1-9-5.3-9-10.7V9.2L16 5.5z' fill='none' stroke='%236ce2b4' stroke-width='2.2'/%3E%3Cpath d='m12.3 16.2 2.5 2.5 5-5.2' fill='none' stroke='white' stroke-width='2.2'/%3E%3C/svg%3E" />
-  <title>GEO &amp; Recall Shield for Shopify · Ultrathink Labs</title>
-  <meta name="description" content="Check Shopify product data against a sample of French and US recall notices. Review product listings and download an llms.txt draft." />${seoMeta}
-  <style>${appStyle}</style>
-</head>
-<body>
-${SVG_SPRITE}
-<a class="skip" href="#main">Skip to catalog scanner</a>
-<div class="wrap">
-  <header class="bar header">
-    <div class="brand">${uiIcon('shield','ico-lg')}Ultrathink Labs<small>Shopify</small></div>
-    <div class="group"><span class="session" id="authStatus">${uiIcon('globe','ico-xs')}Public storefront</span><a href="#billingCard">Plans</a></div>
-  </header>
-  <main id="main">
-    <div class="hero">
-      <div class="hero-copy">
-        <h1>GEO &amp; Recall Shield</h1>
-        <p>Screen Shopify products for possible recalls, check what shopping assistants can read and build an <code>llms.txt</code> catalog.</p>${heroInstallCta}
-      </div>
-      ${LABEL_ART}
-    </div>
-    <section class="panel" aria-label="Catalog scanner">
-      <form id="scanForm" class="scan" onsubmit="handleScanSubmit(event)" novalidate>
-        <label for="shop">Shopify store domain</label>
-        <div class="scan-controls">
-          <div class="input-wrap">${uiIcon('globe')}<input id="shop" name="shop" type="text" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="your-store.myshopify.com" value="${safeDefaultShop}" required aria-describedby="shopHint shopErr" /></div>
-          <button type="submit" id="scanBtn" class="btn primary">${uiIcon('scan')}Scan catalog</button>
-        </div>
-        <div class="hint" id="shopHint">Use your public storefront URL or <code>.myshopify.com</code> domain. Scans are read-only.</div>
-        <div id="shopErr" class="err-msg" role="alert"></div>
-      </form>
-      <noscript>Enable JavaScript to scan a catalog.</noscript>
-      <div id="intro" class="rail">
-        <div class="sources">${uiIcon('shield')}<p>Up to 25 public products. We check recent notices from RappelConso in France and the US CPSC.</p></div>
-        <button type="button" class="link" id="sample" onclick="showSample()">Try a sample report ${uiIcon('arrow')}</button>
-      </div>
-      ${includeAppBridge ? '' : csvPanel}
-      <div id="out" role="region" aria-label="Catalog report" tabindex="-1"></div>
-      <a hidden id="upgradeTopBtn" class="link" href="${safePricingHref}" target="_top" onclick="openManagedPricing(event)">Upgrade to Pro · $14/mo</a>
-      <div id="billingMsg" class="inline-notice" role="status"></div>
-    </section>
-    <section class="billing" id="billingCard" aria-labelledby="billingHeading">
-      <div class="bar">
-        <div>
-          <h2 id="billingHeading">Plans for your store</h2>
-          <p class="plan-summary" id="planPill">${planSummaryText}</p>
-        </div>
-        <a id="managePlansLink" class="btn btn-sm" href="${planActionHref}" ${planLinkAttrs} onclick="openManagedPricing(event)">${managePlansLabel} ${uiIcon('external','ico-xs')}</a>
-      </div>
-      <div class="plans">
-        <div class="plan" id="cardFree">
-          <div class="bar"><h3>Free Starter</h3><span class="badge" id="freeBadge"></span></div>
-          <div class="price">$0 <small>/ month</small></div>
-          <ul>
-            <li>${uiIcon('check','ico-xs')}Scan up to 25 public products at a time</li>
-            <li>${uiIcon('check','ico-xs')}Review possible recall matches and data gaps</li>
-            <li>${uiIcon('check','ico-xs')}Download your report and llms.txt draft</li>
-          </ul>
-          <a id="btnChooseFree" class="btn btn-sm" href="${planActionHref}" ${planLinkAttrs} onclick="openManagedPricing(event)">${chooseFreeLabel} ${uiIcon('external','ico-xs')}</a>
-        </div>
-        <div class="plan" id="cardPro">
-          <div class="bar"><h3>Pro Plan</h3><span class="badge" id="proBadge">7-day free trial</span></div>
-          <div class="price">$14 <small>/ month</small></div>
-          <ul>
-            <li>${uiIcon('check','ico-xs')}Page through Shopify Admin in batches of 50</li>
-            <li>${uiIcon('check','ico-xs')}Review barcodes for up to 10 variants per product</li>
-            <li>${uiIcon('check','ico-xs')}Export each batch with its own evidence and draft</li>
-          </ul>
-          <a id="btnChoosePro" class="btn btn-sm" href="${planActionHref}" ${planLinkAttrs} onclick="openManagedPricing(event)">${chooseProLabel} ${uiIcon('external','ico-xs')}</a>
-        </div>
-      </div>${directInstallRow}
-    </section>
-  </main>
-  <footer class="bar foot">
-    <span class="row">${uiIcon('lock','ico-xs')}Scans leave your storefront unchanged.</span>
-    <nav class="group" aria-label="Resources">
-      <a href="/walkthrough-1.7.mp4" target="_blank" rel="noopener noreferrer" aria-label="Watch sample · 37s, silent report walkthrough in a new tab">Watch sample · 37s</a>
-      <a href="https://eurocompliancestudio.com/privacy" target="_blank" rel="noopener noreferrer">Privacy</a>
-      <a href="https://eurocompliancestudio.com/terms" target="_blank" rel="noopener noreferrer">Terms</a>
-      <a href="https://eurocompliancestudio.com/studio" target="_blank" rel="noopener noreferrer">EuroCompliance Studio</a>
-    </nav>
-  </footer>
-</div>
-<dialog id="planDialog" aria-labelledby="planTitle" aria-describedby="planHelp">
-  <h2 id="planTitle">${dialogTitle}</h2>
-  <p id="planHelp">${dialogHelp}</p>
-  <form onsubmit="continueToPlans(event)">
-    <label for="planShop">Shopify domain</label>
-    <input id="planShop" type="text" inputmode="url" autocapitalize="none" autocomplete="off" spellcheck="false" placeholder="your-store.myshopify.com" required autofocus />
-    <div class="bar">
-      <button class="btn" type="button" onclick="document.getElementById('planDialog').close()">Cancel</button>
-      <button class="btn primary" type="submit">${dialogSubmitLabel} ${uiIcon('external','ico-xs')}</button>
-    </div>
-  </form>${dialogAlt}
-</dialog>
-<div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true"></div>
-<script>
-const APP_HANDLE = ${safeInlineJson(safeAppHandle)};
-const IS_EMBEDDED_APP = ${includeAppBridge ? 'true' : 'false'};
-const SHOPIFY_APP_URL = ${safeInlineJson(listingUrl)};
-let managedPricingUrl = ${safeInlineJson(pricingUrl)};
-const demo = ${DEMO_JSON};
-${includeAppBridge ? '' : CSV_SCRIPT + '\n'}${APP_CLIENT}
-</script>
-</body></html>`;
+    ? '<meta name="robots" content="noindex, nofollow" />'
+    : `<link rel="canonical" href="https://app.eurocompliancestudio.com/" />`
+      + `<meta property="og:type" content="website" />`
+      + `<meta property="og:site_name" content="Ultrathink Labs" />`
+      + `<meta property="og:title" content="${PAGE_TITLE}" />`
+      + `<meta property="og:description" content="${PAGE_DESC}" />`
+      + `<meta property="og:url" content="https://app.eurocompliancestudio.com/" />`
+      + `<meta name="twitter:card" content="summary" />`
+      + `<meta name="twitter:title" content="${PAGE_TITLE}" />`
+      + `<meta name="twitter:description" content="${PAGE_DESC}" />`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8" />`
+    + `<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />`
+    + `<meta name="shopify-api-key" content="${safeClientId}" />${appBridgeTag}`
+    + `<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23101615'/%3E%3Cpath d='M16 5.5 25 9.2v6.6c0 5.4-3.8 9.6-9 10.7-5.2-1.1-9-5.3-9-10.7V9.2L16 5.5z' fill='none' stroke='%236ce2b4' stroke-width='2.2'/%3E%3Cpath d='m12.3 16.2 2.5 2.5 5-5.2' fill='none' stroke='white' stroke-width='2.2'/%3E%3C/svg%3E" />`
+    + `<title>${PAGE_TITLE}</title><meta name="description" content="${PAGE_DESC}" />${seoMeta}`
+    + `<style>${appStyle}</style></head><body>${SVG_SPRITE}`
+    + `<a class="skip" href="#main">Skip to catalog scanner</a>`
+    + `<div class="wrap"><header class="bar header">`
+    + `<div class="brand">${uiIcon('shield','ico-lg')}Ultrathink Labs<small>Shopify</small></div>`
+    + `<div class="group"><span class="session" id="authStatus">${uiIcon('globe','ico-xs')}Public storefront</span><a href="#billingCard">Plans</a></div>`
+    + `</header><main id="main"><div class="hero"><div class="hero-copy">`
+    + `<h1>GEO &amp; Recall Shield</h1>`
+    + `<p>Screen Shopify products for possible recalls, check what shopping assistants can read and build an <code>llms.txt</code> catalog.</p>${heroInstallCta}`
+    + `</div>${LABEL_ART}</div>`
+    + `<section class="panel" aria-label="Catalog scanner">`
+    + `<form id="scanForm" class="scan" onsubmit="handleScanSubmit(event)" novalidate>`
+    + `<label for="shop">Shopify store domain</label>`
+    + `<div class="scan-controls">`
+    + `<div class="input-wrap">${uiIcon('globe')}<input id="shop" name="shop" type="text" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="your-store.myshopify.com" value="${safeDefaultShop}" required aria-describedby="shopHint shopErr" /></div>`
+    + `<button type="submit" id="scanBtn" class="btn primary">${uiIcon('scan')}Scan catalog</button>`
+    + `</div>`
+    + `<div class="hint" id="shopHint">Use your public storefront URL or <code>.myshopify.com</code> domain. Scans are read-only.</div>`
+    + `<div id="shopErr" class="err-msg" role="alert"></div></form>`
+    + `<noscript>Enable JavaScript to scan a catalog.</noscript>`
+    + `<div id="intro" class="rail"><div class="sources">${uiIcon('shield')}<p>Up to 25 public products. We check recent notices from RappelConso in France and the US CPSC.</p></div>`
+    + `<button type="button" class="link" id="sample" onclick="showSample()">Try a sample report ${uiIcon('arrow')}</button></div>`
+    + `${includeAppBridge ? '' : csvPanel}`
+    + `<div id="out" role="region" aria-label="Catalog report" tabindex="-1"></div>`
+    + `<a hidden id="upgradeTopBtn" class="link" href="${safePricingHref}" target="_top" onclick="openManagedPricing(event)">Upgrade to Pro · $14/mo</a>`
+    + `<div id="billingMsg" class="inline-notice" role="status"></div></section>`
+    + `<section class="billing" id="billingCard" aria-labelledby="billingHeading">`
+    + `<div class="bar"><div><h2 id="billingHeading">Plans for your store</h2><p class="plan-summary" id="planPill">${planSummaryText}</p></div>`
+    + `<a id="managePlansLink" class="btn btn-sm" href="${planActionHref}" ${planLinkAttrs} onclick="openManagedPricing(event)">${managePlansLabel} ${uiIcon('external','ico-xs')}</a></div>`
+    + `<div class="plans"><div class="plan" id="cardFree">`
+    + `<div class="bar"><h3>Free Starter</h3><span class="badge" id="freeBadge"></span></div>`
+    + `<div class="price">$0 <small>/ month</small></div><ul>`
+    + `<li>${uiIcon('check','ico-xs')}Scan up to 25 public products at a time</li>`
+    + `<li>${uiIcon('check','ico-xs')}Review possible recall matches and data gaps</li>`
+    + `<li>${uiIcon('check','ico-xs')}Download your report and llms.txt draft</li></ul>`
+    + `<a id="btnChooseFree" class="btn btn-sm" href="${planActionHref}" ${planLinkAttrs} onclick="openManagedPricing(event)">${chooseFreeLabel} ${uiIcon('external','ico-xs')}</a></div>`
+    + `<div class="plan" id="cardPro">`
+    + `<div class="bar"><h3>Pro Plan</h3><span class="badge" id="proBadge">7-day free trial</span></div>`
+    + `<div class="price">$14 <small>/ month</small></div><ul>`
+    + `<li>${uiIcon('check','ico-xs')}Page through Shopify Admin in batches of 50</li>`
+    + `<li>${uiIcon('check','ico-xs')}Review barcodes for up to 10 variants per product</li>`
+    + `<li>${uiIcon('check','ico-xs')}Export each batch with its own evidence and draft</li></ul>`
+    + `<a id="btnChoosePro" class="btn btn-sm" href="${planActionHref}" ${planLinkAttrs} onclick="openManagedPricing(event)">${chooseProLabel} ${uiIcon('external','ico-xs')}</a></div>`
+    + `</div>${directInstallRow}</section></main>`
+    + `<footer class="bar foot"><span class="row">${uiIcon('lock','ico-xs')}Scans leave your storefront unchanged.</span>`
+    + `<nav class="group" aria-label="Resources">`
+    + `<a href="/walkthrough-1.7.mp4" target="_blank" rel="noopener noreferrer" aria-label="Watch sample · 37s, silent report walkthrough in a new tab">Watch sample · 37s</a>`
+    + `<a href="https://eurocompliancestudio.com/privacy" target="_blank" rel="noopener noreferrer">Privacy</a>`
+    + `<a href="https://eurocompliancestudio.com/terms" target="_blank" rel="noopener noreferrer">Terms</a>`
+    + `<a href="https://eurocompliancestudio.com/studio" target="_blank" rel="noopener noreferrer">EuroCompliance Studio</a>`
+    + `</nav></footer></div>`
+    + `<dialog id="planDialog" aria-labelledby="planTitle" aria-describedby="planHelp">`
+    + `<h2 id="planTitle">${dialogTitle}</h2><p id="planHelp">${dialogHelp}</p>`
+    + `<form onsubmit="continueToPlans(event)"><label for="planShop">Shopify domain</label>`
+    + `<input id="planShop" type="text" inputmode="url" autocapitalize="none" autocomplete="off" spellcheck="false" placeholder="your-store.myshopify.com" required autofocus />`
+    + `<div class="bar"><button class="btn" type="button" onclick="document.getElementById('planDialog').close()">Cancel</button>`
+    + `<button class="btn primary" type="submit">${dialogSubmitLabel} ${uiIcon('external','ico-xs')}</button></div>`
+    + `</form>${dialogAlt}</dialog>`
+    + `<div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true"></div>`
+    + `<script>const APP_HANDLE=${safeInlineJson(safeAppHandle)};const IS_EMBEDDED_APP=${includeAppBridge ? 'true' : 'false'};const SHOPIFY_APP_URL=${safeInlineJson(listingUrl)};let managedPricingUrl=${safeInlineJson(pricingUrl)};const demo=${DEMO_JSON};${includeAppBridge ? '' : CSV_SCRIPT + '\n'}${appClient}</script>`
+    + `</body></html>`;
 }

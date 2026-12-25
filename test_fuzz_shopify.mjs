@@ -674,13 +674,130 @@ test('v1.8.9 red-team regressions: >2MB cold Range fallback (Content-Length & ch
 
   // 4. P2: Desktop .pages a (36px) must precede @media (max-width: 560px) so mobile 44px touch target is never overridden
   const pageHtml = await (await worker.fetch(new Request('https://app.eurocompliancestudio.com/'), {}, {})).text();
-  const desktopRule = '.pages a {display:inline-flex;align-items:center;min-height:36px}';
-  const mobileRule = '.header a,.foot a,.alert a,.pages a {display:inline-flex;align-items:center;min-height:44px}';
-  const desktopPagesIdx = pageHtml.indexOf(desktopRule);
-  const mobileMediaIdx = pageHtml.indexOf('@media (max-width: 560px)');
-  const mobilePagesIdx = pageHtml.indexOf(mobileRule);
-  assert.ok(desktopPagesIdx > 0, 'Desktop .pages a 36px rule must exist');
-  assert.ok(mobileMediaIdx > desktopPagesIdx, 'Desktop .pages a rule must appear BEFORE @media (max-width: 560px)');
-  assert.ok(mobilePagesIdx > mobileMediaIdx, 'Mobile 44px rule must appear inside @media (max-width: 560px)');
-  assert.equal(pageHtml.indexOf('.pages a {', mobilePagesIdx + mobileRule.length), -1, 'No .pages a rule may appear after mobile 44px media rule');
+  const desktopMatch = /\.pages a\s*\{display:inline-flex;align-items:center;min-height:36px\}/.exec(pageHtml);
+  const mobileMediaMatch = /@media\s*\(max-width:\s*560px\)/.exec(pageHtml);
+  const mobileMatch = /\.header a,\.foot a,\.alert a,\.pages a\s*\{display:inline-flex;align-items:center;min-height:44px\}/.exec(pageHtml);
+  assert.ok(desktopMatch && desktopMatch.index > 0, 'Desktop .pages a 36px rule must exist');
+  assert.ok(mobileMediaMatch && mobileMediaMatch.index > desktopMatch.index, 'Desktop .pages a rule must appear BEFORE @media (max-width: 560px)');
+  assert.ok(mobileMatch && mobileMatch.index > mobileMediaMatch.index, 'Mobile 44px rule must appear inside @media (max-width: 560px)');
+  assert.equal(/\.pages a\s*\{/.test(pageHtml.slice(mobileMatch.index + mobileMatch[0].length)), false, 'No .pages a rule may appear after mobile 44px media rule');
+});
+
+test('Omega v3: same-site CSRF 403, chunked 200 non-caching, malformed cold Range skips 2MB warm, and traefik.me/localho.st SSRF blocked', async (t) => {
+  // 1) Sec-Fetch-Site: same-site cookie CSRF rejected with 403
+  const sameSiteRes = await worker.fetch(new Request('https://app.eurocompliancestudio.com/api/billing/subscribe', {
+    method: 'POST',
+    headers: { 'sec-fetch-site': 'same-site', cookie: 'ut_shopify_sess=abc' },
+  }), {}, {});
+  assert.equal(sameSiteRes.status, 403);
+
+  // 2) Malformed Range on cold cache forwards Range directly (does NOT warm full 2MB asset into edgeCache)
+  const origCaches = globalThis.caches;
+  const cacheStore = new Map();
+  globalThis.caches = {
+    default: {
+      async match(req) { const r = cacheStore.get(typeof req === 'string' ? req : req.url); return r ? r.clone() : undefined; },
+      async put(req, res) { cacheStore.set(typeof req === 'string' ? req : req.url, res.clone()); },
+    },
+  };
+  let seenForwardedRange = null;
+  try {
+    t.mock.method(globalThis, 'fetch', async (_url, opts) => {
+      seenForwardedRange = opts?.headers?.range ?? null;
+      return new Response(null, { status: 416, headers: { 'content-range': 'bytes */100' } });
+    });
+    const badRangeRes = await worker.fetch(new Request('https://app.eurocompliancestudio.com/demo.mp4', {
+      headers: { range: 'items=0-3' },
+    }), {}, {});
+    assert.equal(badRangeRes.status, 416);
+    assert.equal(seenForwardedRange, 'items=0-3');
+    assert.equal(cacheStore.size, 0, 'Malformed cold Range must not warm full video into cache');
+
+    // 3) Chunked 200 without Content-Length must NOT enter edgeCache when maxCacheBytes is set
+    t.mock.method(globalThis, 'fetch', async () => new Response('chunked-video', { status: 200 }));
+    const chunkedRes = await worker.fetch(new Request('https://app.eurocompliancestudio.com/demo.mp4'), {}, {});
+    assert.equal(chunkedRes.status, 200);
+    assert.equal(cacheStore.size, 0, 'Chunked 200 without Content-Length must bypass edgeCache');
+  } finally {
+    globalThis.caches = origCaches;
+  }
+
+  // 4) SSRF blocks traefik.me & localho.st
+  for (const blocked of ['127.0.0.1.traefik.me', 'traefik.me', 'app.localho.st', 'localho.st']) {
+    const r = await worker.fetch(new Request(`https://app.eurocompliancestudio.com/api/scan?shop=${blocked}`), {}, {});
+    assert.equal(r.status, 400, `Expected 400 SSRF block for ${blocked}`);
+  }
+});
+
+test('v1.8.10 Mutant #7 & #8 boundaries: JWT CLOCK_SKEW_SEC=10, cookie opened.iat+5, and /proof-billing.png + /demo.mp4 Content-Length guard', async (t) => {
+  const secret = 'mutant-78-secret';
+  const apiKey = 'mutant-78-key';
+  const env = { SHOPIFY_API_KEY: apiKey, SHOPIFY_API_SECRET: secret };
+  const nowSec = Math.floor(Date.now() / 1000);
+  const b64u = (v) => Buffer.from(JSON.stringify(v)).toString('base64url');
+  const signJwt = (payload) => {
+    const body = `${b64u({ alg: 'HS256', typ: 'JWT' })}.${b64u(payload)}`;
+    return `${body}.${crypto.createHmac('sha256', secret).update(body).digest('base64url')}`;
+  };
+  const basePayload = { aud: apiKey, dest: 'https://acme.myshopify.com', iss: 'https://acme.myshopify.com/admin', sub: '7' };
+
+  // Mutant #7a: exact JWT CLOCK_SKEW_SEC = 10 boundaries (nbf: +10 pass / +11 fail; exp: -9 pass / -10 & -11 fail)
+  assert.equal((await verifySessionTokenJwtDetailed(signJwt({ ...basePayload, nbf: nowSec + 10, exp: nowSec + 60 }), apiKey, secret, nowSec)).ok, true);
+  assert.equal((await verifySessionTokenJwtDetailed(signJwt({ ...basePayload, nbf: nowSec + 11, exp: nowSec + 60 }), apiKey, secret, nowSec)).reason, 'not_yet_valid');
+  assert.equal((await verifySessionTokenJwtDetailed(signJwt({ ...basePayload, exp: nowSec - 9 }), apiKey, secret, nowSec)).ok, true);
+  assert.equal((await verifySessionTokenJwtDetailed(signJwt({ ...basePayload, exp: nowSec - 10 }), apiKey, secret, nowSec)).reason, 'expired');
+  assert.equal((await verifySessionTokenJwtDetailed(signJwt({ ...basePayload, exp: nowSec - 11 }), apiKey, secret, nowSec)).reason, 'expired');
+
+  // Mutant #7b: exact cookie opened.iat + 5 boundary (reqTs === opened.iat + 5 preserves session; +6 triggers valid-HMAC OAuth re-auth)
+  const sp = new URLSearchParams({ shop: 'acme.myshopify.com', timestamp: String(nowSec) });
+  const msg = [...sp.entries()].sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([k, v]) => `${k}=${v}`).join('&');
+  sp.set('hmac', crypto.createHmac('sha256', secret).update(msg, 'utf8').digest('hex'));
+  const cookiePlus5 = await sealTokenCookie({ shop: 'acme.myshopify.com', accessToken: 'shpat_p5', iat: nowSec - 5, exp: nowSec + 600 }, secret);
+  const cookiePlus6 = await sealTokenCookie({ shop: 'acme.myshopify.com', accessToken: 'shpat_p6', iat: nowSec - 6, exp: nowSec + 600 }, secret);
+  const r5 = await worker.fetch(new Request(`https://app.eurocompliancestudio.com/?${sp.toString()}`, {
+    headers: { cookie: `ut_shopify_sess=${encodeURIComponent(cookiePlus5)}` },
+  }), env, {});
+  assert.equal(r5.status, 200);
+  assert.equal(r5.headers.get('location'), null);
+  assert.equal(r5.headers.get('set-cookie'), null);
+  const r6 = await worker.fetch(new Request(`https://app.eurocompliancestudio.com/?${sp.toString()}`, {
+    headers: { cookie: `ut_shopify_sess=${encodeURIComponent(cookiePlus6)}` },
+  }), env, {});
+  assert.equal(r6.status, 302);
+  assert.match(r6.headers.get('location') || '', /^https:\/\/acme\.myshopify\.com\/admin\/oauth\/authorize\?/);
+  assert.match(r6.headers.get('set-cookie') || '', /ut_oauth_state=/);
+
+  // Mutant #8: /proof-billing.png & /demo.mp4 with omitted Content-Length or Content-Length: '10000000' NEVER call caches.default.put
+  const origCaches = globalThis.caches;
+  let putCount = 0;
+  globalThis.caches = {
+    default: {
+      async match() { return undefined; },
+      async put() { putCount++; },
+    },
+  };
+  try {
+    for (const path of ['/proof-billing.png', '/demo.mp4']) {
+      for (const headers of [{}, { 'content-length': '10000000' }, { 'content-length': '0' }, { 'content-length': '1e2' }]) {
+        putCount = 0;
+        const waitPromises = [];
+        t.mock.method(globalThis, 'fetch', async () => new Response('asset-data', { status: 200, headers }));
+        const res = await worker.fetch(new Request(`https://app.eurocompliancestudio.com${path}`), env, { waitUntil: (p) => waitPromises.push(p) });
+        assert.equal(res.status, 200);
+        await res.arrayBuffer();
+        await Promise.all(waitPromises);
+        assert.equal(putCount, 0, `${path} with ${JSON.stringify(headers)} must never call caches.default.put`);
+      }
+      putCount = 0;
+      const waitPromises = [];
+      t.mock.method(globalThis, 'fetch', async () => new Response('abcd', { status: 200, headers: { 'content-length': '4' } }));
+      const okRes = await worker.fetch(new Request(`https://app.eurocompliancestudio.com${path}`), env, { waitUntil: (p) => waitPromises.push(p) });
+      assert.equal(okRes.status, 200);
+      await okRes.arrayBuffer();
+      await Promise.all(waitPromises);
+      assert.equal(putCount, 1, `${path} with valid content-length: 4 must cache`);
+    }
+  } finally {
+    globalThis.caches = origCaches;
+  }
 });

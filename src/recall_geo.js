@@ -1,5 +1,6 @@
 /** Shopify Storefront + Admin GraphQL /llms.txt AI-Shopping Generator & Direct EU GPSR / US CPSC / FR RappelConso Recall Shield. */
 
+import { readBoundedJson as readBoundedJsonCore } from './bounded_read.js';
 import { isValidShopDomain } from './shopify_crypto.js';
 
 import { matchCatalogRecalls, numericIdentifier, recallSnapshot } from './recall_feeds.js';
@@ -8,11 +9,12 @@ export { fetchDirectGlobalRecalls, matchCatalogRecalls } from './recall_feeds.js
 const PUBLIC_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
 const BLOCKED_DOMAIN_SUFFIXES = [
   '.local', '.internal', '.localhost', '.lan', '.arpa', '.eurocompliancestudio.com',
-  '.nip.io', '.sslip.io', '.xip.io', '.localtest.me', '.lvh.me', '.vcap.me', '.metadata.goog',
+  '.nip.io', '.sslip.io', '.xip.io', '.localtest.me', '.lvh.me', '.vcap.me',
+  '.traefik.me', '.localho.st', '.metadata.goog',
 ];
 const BLOCKED_EXACT_HOSTS = new Set([
   'eurocompliancestudio.com', 'metadata.google.internal', 'metadata.goog',
-  'localtest.me', 'lvh.me', 'vcap.me',
+  'localtest.me', 'lvh.me', 'vcap.me', 'traefik.me', 'localho.st',
 ]);
 const DEFAULT_API_VERSION = '2026-10';
 const ADMIN_GRAPHQL_TIMEOUT_MS = 6000;
@@ -84,41 +86,7 @@ function formatPlanPrice(amount, currencyCode, interval) {
 }
 
 async function readBoundedJson(resp, maxBytes = MAX_SHOPIFY_JSON_BYTES) {
-  const cl = Number(resp?.headers?.get?.('content-length') || 0);
-  if (Number.isFinite(cl) && cl > maxBytes) {
-    cancelBody(resp);
-    throw new Error('Shopify response exceeds size limit');
-  }
-  if (!resp?.body || typeof resp.body.getReader !== 'function') {
-    const text = await resp.text();
-    if (new TextEncoder().encode(text).byteLength > maxBytes) throw new Error('Shopify response exceeds size limit');
-    return JSON.parse(text);
-  }
-  const reader = resp.body.getReader();
-  const chunks = [];
-  let received = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (!value?.byteLength) continue;
-      received += value.byteLength;
-      if (received > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new Error('Shopify response exceeds size limit');
-      }
-      chunks.push(value);
-    }
-  } catch (err) {
-    await reader.cancel().catch(() => {});
-    throw err;
-  } finally {
-    reader.releaseLock?.();
-  }
-  const merged = new Uint8Array(received);
-  let offset = 0;
-  for (const chunk of chunks) { merged.set(chunk, offset); offset += chunk.byteLength; }
-  return JSON.parse(DEC.decode(merged));
+  return readBoundedJsonCore(resp, maxBytes, 'Shopify response exceeds size limit');
 }
 
 async function fetchAdminGraphql(shop, accessToken, apiVersion, payload) {
@@ -324,12 +292,14 @@ async function readBoundedText(resp, maxBytes) {
     while (received < maxBytes) {
       const { done, value } = await reader.read();
       if (done) break;
+      if (!value?.byteLength) continue;
       const slice = value.byteLength > maxBytes - received ? value.subarray(0, maxBytes - received) : value;
       chunks.push(slice);
       received += slice.byteLength;
     }
   } finally {
     reader.cancel().catch(() => {});
+    reader.releaseLock?.();
   }
   const merged = new Uint8Array(received);
   let offset = 0;
