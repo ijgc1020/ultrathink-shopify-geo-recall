@@ -491,16 +491,23 @@ const wrongSp = new URLSearchParams(asciiSp);
 wrongSp.set('hmac', crypto.createHmac('sha256', SECRET).update(wrongLocaleMsg, 'utf8').digest('hex'));
 assert.equal(await verifyOAuthHmac(wrongSp, SECRET), false);
 
-// Real-code mode OAuth Login-CSRF protection (requires BOTH cookieState and reqState equal + clears cookie)
-const prodNoStateSp = signOAuthParams({ code: 'real_code', shop: 'acme.myshopify.com', timestamp: '1700000000' });
+// Real-code mode OAuth Login-CSRF + timestamp freshness + shop-bound state protection
+const prodNoStateSp = signOAuthParams({ code: 'real_code', shop: 'acme.myshopify.com', timestamp: String(now) });
 const prodNoStateRes = await call(`/auth/callback?${prodNoStateSp}`, {}, ENV_PROD);
 assert.equal(prodNoStateRes.status, 403);
 assert((prodNoStateRes.headers.get('set-cookie') || '').includes('ut_oauth_state=;'));
 assert((prodNoStateRes.headers.get('set-cookie') || '').includes('Max-Age=0'));
 
-const prodStateSp = signOAuthParams({ code: 'real_code', shop: 'acme.myshopify.com', state: 'st_good_999', timestamp: '1700000000' });
+const prodStaleSp = signOAuthParams({ code: 'real_code', shop: 'acme.myshopify.com', state: 'st_good_999', timestamp: '1700000000' });
+assert.equal((await call(`/auth/callback?${prodStaleSp}`, { headers: { cookie: 'ut_oauth_state=acme.myshopify.com:st_good_999' } }, ENV_PROD)).status, 401);
+
+const prodNoCodeSp = signOAuthParams({ shop: 'acme.myshopify.com', timestamp: String(now) });
+assert.equal((await call(`/auth/callback?${prodNoCodeSp}`, {}, ENV_PROD)).status, 400);
+
+const prodStateSp = signOAuthParams({ code: 'real_code', shop: 'acme.myshopify.com', state: 'st_good_999', timestamp: String(now) });
 assert.equal((await call(`/auth/callback?${prodStateSp}`, {}, ENV_PROD)).status, 403);
-assert.equal((await call(`/auth/callback?${prodStateSp}`, { headers: { cookie: 'ut_oauth_state=st_wrong_111' } }, ENV_PROD)).status, 403);
+assert.equal((await call(`/auth/callback?${prodStateSp}`, { headers: { cookie: 'ut_oauth_state=acme.myshopify.com:st_wrong_111' } }, ENV_PROD)).status, 403);
+assert.equal((await call(`/auth/callback?${prodStateSp}`, { headers: { cookie: 'ut_oauth_state=other.myshopify.com:st_good_999' } }, ENV_PROD)).status, 403);
 
 await withMockFetch(
   async (u) => {
@@ -508,7 +515,7 @@ await withMockFetch(
     return new Response(JSON.stringify({ access_token: 'shpat_live_oauth_token' }), { status: 200 });
   },
   async () => {
-    const prodOk = await call(`/auth/callback?${prodStateSp}`, { headers: { cookie: 'ut_oauth_state=st_good_999' } }, ENV_PROD);
+    const prodOk = await call(`/auth/callback?${prodStateSp}`, { headers: { cookie: 'ut_oauth_state=acme.myshopify.com:st_good_999' } }, ENV_PROD);
     assert.equal(prodOk.status, 302);
     const setCookies = prodOk.headers.getSetCookie ? prodOk.headers.getSetCookie() : [prodOk.headers.get('set-cookie') || ''];
     const joined = setCookies.join('\n');

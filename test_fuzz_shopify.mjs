@@ -554,4 +554,133 @@ test('v1.8.9: /llms.txt 503 partial scoring, variants_truncated_count banner, 40
     }), { status: 200, headers: { 'content-type': 'application/json' } });
   });
   await assert.rejects(() => fetchActiveAppSubscriptions('acme.myshopify.com', 'tok'), /exceeds size limit/i);
+
+  // 5. Apex v2: 5,000-char ?shop= parameter is truncated/ignored and never evicts cached public root ETag
+  const apexRoot1 = await worker.fetch(new Request('https://app.eurocompliancestudio.com/'), {}, {});
+  assert.equal(apexRoot1.status, 200);
+  const apexRootEtag = apexRoot1.headers.get('etag');
+  assert.ok(apexRootEtag);
+  const longShop = 'a'.repeat(5000) + '.com';
+  const spamRes = await worker.fetch(new Request(`https://app.eurocompliancestudio.com/?shop=${longShop}`), {}, {});
+  assert.equal(spamRes.status, 200);
+  const spamHtml = await spamRes.text();
+  assert.equal(spamHtml.includes(longShop), false, 'Oversized ?shop= must not be reflected into HTML');
+  const apexRoot304 = await worker.fetch(new Request('https://app.eurocompliancestudio.com/', { headers: { 'if-none-match': apexRootEtag } }), {}, {});
+  assert.equal(apexRoot304.status, 304);
+});
+
+test('v1.8.9 red-team regressions: >2MB cold Range fallback (Content-Length & chunked), non-200 bodyTimer cleanup, and mobile .pages a 44px cascade', async (t) => {
+  const origCaches = globalThis.caches;
+  const cacheStore = new Map();
+  globalThis.caches = {
+    default: {
+      async match(req) { const r = cacheStore.get(req.url); return r ? r.clone() : undefined; },
+      async put(req, resp) { cacheStore.set(req.url, resp.clone()); },
+    },
+  };
+  try {
+    // 1. P0: Content-Length: 3000000 cold Range -> cancels 200 stream, falls back to direct Range 206, cacheStore stays empty
+    let clCanceled = false;
+    let calls = 0;
+    t.mock.method(globalThis, 'fetch', async (_url, opts) => {
+      calls++;
+      if (!opts?.headers?.range) {
+        return new Response(new ReadableStream({
+          pull(controller) { controller.enqueue(new Uint8Array(64)); },
+          cancel() { clCanceled = true; },
+        }), { status: 200, headers: { 'content-type': 'video/mp4', 'content-length': '3000000' } });
+      }
+      assert.equal(opts.headers.range, 'bytes=0-7');
+      return new Response('BIGVIDEO', {
+        status: 206,
+        headers: { 'content-type': 'video/mp4', 'content-range': 'bytes 0-7/3000000', 'content-length': '8', etag: '"big-cl"' },
+      });
+    });
+    const rCl = await worker.fetch(new Request('https://app.eurocompliancestudio.com/demo.mp4', {
+      headers: { range: 'bytes=0-7' },
+    }), {}, {});
+    assert.equal(rCl.status, 206);
+    assert.equal(rCl.headers.get('content-range'), 'bytes 0-7/3000000');
+    assert.equal(rCl.headers.get('etag'), '"big-cl"');
+    assert.equal(await rCl.text(), 'BIGVIDEO');
+    assert.equal(calls, 2);
+    assert.equal(clCanceled, true, 'Oversize Content-Length upstream stream must be canceled');
+    assert.equal(cacheStore.size, 0, 'Oversize >2MB asset must NOT populate caches.default');
+
+    // 2. P0: Chunked >2 MiB cold Range (no Content-Length) -> aborts stream past 2 MiB, falls back to direct Range 206, cacheStore stays empty
+    let chunkedCanceled = false;
+    let chunkedCalls = 0;
+    const chunk256k = new Uint8Array(262_144).fill(65);
+    t.mock.method(globalThis, 'fetch', async (_url, opts) => {
+      chunkedCalls++;
+      if (!opts?.headers?.range) {
+        let emitted = 0;
+        return new Response(new ReadableStream({
+          pull(controller) {
+            if (emitted++ >= 12) { controller.close(); return; }
+            controller.enqueue(chunk256k);
+          },
+          cancel() { chunkedCanceled = true; },
+        }), { status: 200, headers: { 'content-type': 'video/mp4' } });
+      }
+      assert.equal(opts.headers.range, 'bytes=10-17');
+      return new Response('CHUNKED!', {
+        status: 206,
+        headers: { 'content-type': 'video/mp4', 'content-range': 'bytes 10-17/3145728', 'content-length': '8', etag: '"big-chunked"' },
+      });
+    });
+    const rChunked = await worker.fetch(new Request('https://app.eurocompliancestudio.com/walkthrough-1.7.mp4', {
+      headers: { range: 'bytes=10-17' },
+    }), {}, {});
+    assert.equal(rChunked.status, 206);
+    assert.equal(rChunked.headers.get('content-range'), 'bytes 10-17/3145728');
+    assert.equal(rChunked.headers.get('etag'), '"big-chunked"');
+    assert.equal(await rChunked.text(), 'CHUNKED!');
+    assert.equal(chunkedCalls, 2);
+    assert.equal(chunkedCanceled, true, 'Overflowing chunked stream must be canceled');
+    assert.equal(cacheStore.size, 0, 'Overflowing chunked >2MiB asset must NOT populate caches.default');
+
+    // 3. P1: Non-200 cold Range responses (416, 404, 500, 502, 503) must ALWAYS clear the 12s bodyTimer
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+    const active12sTimers = new Set();
+    let nextFakeTimerId = 90000;
+    t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+      if (ms === 12000) {
+        const id = ++nextFakeTimerId;
+        active12sTimers.add(id);
+        return id;
+      }
+      return origSetTimeout(fn, ms, ...args);
+    });
+    t.mock.method(globalThis, 'clearTimeout', (id) => {
+      if (active12sTimers.delete(id)) return;
+      origClearTimeout(id);
+    });
+    for (const [status, expectedStatus] of [[416, 416], [404, 502], [500, 502], [502, 502], [503, 502]]) {
+      t.mock.method(globalThis, 'fetch', async () => new Response('err', {
+        status,
+        headers: status === 416 ? { 'content-range': 'bytes */100' } : {},
+      }));
+      const res = await worker.fetch(new Request('https://app.eurocompliancestudio.com/demo.mp4', {
+        headers: { range: 'bytes=0-7' },
+      }), {}, {});
+      assert.equal(res.status, expectedStatus, `Cold Range upstream ${status} should yield ${expectedStatus}`);
+      assert.equal(active12sTimers.size, 0, `12s bodyTimer leaked on cold Range upstream status=${status}`);
+    }
+  } finally {
+    globalThis.caches = origCaches;
+  }
+
+  // 4. P2: Desktop .pages a (36px) must precede @media (max-width: 560px) so mobile 44px touch target is never overridden
+  const pageHtml = await (await worker.fetch(new Request('https://app.eurocompliancestudio.com/'), {}, {})).text();
+  const desktopRule = '.pages a {display:inline-flex;align-items:center;min-height:36px}';
+  const mobileRule = '.header a,.foot a,.alert a,.pages a {display:inline-flex;align-items:center;min-height:44px}';
+  const desktopPagesIdx = pageHtml.indexOf(desktopRule);
+  const mobileMediaIdx = pageHtml.indexOf('@media (max-width: 560px)');
+  const mobilePagesIdx = pageHtml.indexOf(mobileRule);
+  assert.ok(desktopPagesIdx > 0, 'Desktop .pages a 36px rule must exist');
+  assert.ok(mobileMediaIdx > desktopPagesIdx, 'Desktop .pages a rule must appear BEFORE @media (max-width: 560px)');
+  assert.ok(mobilePagesIdx > mobileMediaIdx, 'Mobile 44px rule must appear inside @media (max-width: 560px)');
+  assert.equal(pageHtml.indexOf('.pages a {', mobilePagesIdx + mobileRule.length), -1, 'No .pages a rule may appear after mobile 44px media rule');
 });

@@ -519,15 +519,7 @@ function saveStoreMeta(domain, llms, ucp) {
 export async function scanShopifyStore(rawDomain, options = {}, ctx = null) {
   const domain = sanitizeStoreDomain(rawDomain);
   const isProNextPage = Boolean(options.after) && Boolean(options.accessToken);
-  let catalog;
-  let prefetchedSnapshot = null;
-  if (isProNextPage) {
-    prefetchedSnapshot = recallSnapshot(ctx);
-    prefetchedSnapshot.catch(() => {});
-    catalog = await fetchCatalog(domain, options);
-  } else {
-    catalog = await fetchCatalog(domain, options);
-  }
+  const catalog = await fetchCatalog(domain, options);
   if (catalog.catalogSource === 'none') {
     const denied = DENIED.has(catalog.prodStatus);
     return {
@@ -552,7 +544,7 @@ export async function scanShopifyStore(rawDomain, options = {}, ctx = null) {
     warmMeta && warmMeta.llms !== 'unavailable' ? warmMeta.llms : checkFile(domain, '/llms.txt', 'text/plain,text/markdown', MAX_LLMS_BYTES,
       (text) => /^#\s+\S/m.test(text.trim()) && !/<(?:html|!doctype|head|body)\b/i.test(text.slice(0, 400))),
     warmMeta && warmMeta.ucp !== 'unavailable' ? warmMeta.ucp : checkFile(domain, '/.well-known/ucp', 'application/json', MAX_MANIFEST_BYTES, validUcp),
-    prefetchedSnapshot || recallSnapshot(ctx),
+    recallSnapshot(ctx),
   ]);
   if (!isProNextPage && catalog.catalogSource === 'shopify_admin_graphql' && (llms !== 'unavailable' || ucp !== 'unavailable')) {
     saveStoreMeta(domain, llms, ucp);

@@ -139,6 +139,7 @@ tr:hover td {background:rgba(255,255,255,.035)}
 .index-box p {font-size:14px;color:var(--muted);margin:8px 0 12px}
 pre {border-radius:8px;background:var(--well);padding:16px;max-height:240px;overflow:auto;color:#d7e3dd;font:14px/1.6 "Cascadia Mono",Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
 .pages {margin-top:20px}
+.pages a {display:inline-flex;align-items:center;min-height:36px}
 .skel-wrap {padding:24px 0 4px}
 .skel {background:var(--line);display:block;height:12px;margin-top:16px;border-radius:4px}
 .skel:last-child {width:60%}

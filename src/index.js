@@ -236,6 +236,13 @@ function buildEmbeddedCsp(shopParam) {
   ].join('; ') + ';';
 }
 
+function isFreshOAuthTimestamp(searchParams, nowSec = Math.floor(Date.now() / 1000)) {
+  const rawTs = searchParams.get('timestamp');
+  const reqTs = rawTs !== null ? Number(rawTs) : NaN;
+  const ok = rawTs !== null && /^\d+$/.test(rawTs) && Number.isSafeInteger(reqTs) && Math.abs(nowSec - reqTs) <= OAUTH_TS_WINDOW_SEC;
+  return { ok, reqTs };
+}
+
 function startOAuthRedirect(origin, shop, clientId) {
   const state = randomHex(16);
   const redirectUri = encodeURIComponent(`${origin}/auth/callback`);
@@ -246,7 +253,7 @@ function startOAuthRedirect(origin, shop, clientId) {
       location: target,
       'cache-control': 'no-store',
       ...BASE_SEC_HEADERS,
-      'set-cookie': `${STATE_COOKIE_NAME}=${state}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600`,
+      'set-cookie': `${STATE_COOKIE_NAME}=${shop}:${state}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=600`,
     },
   });
 }
@@ -326,25 +333,35 @@ async function proxyStaticAsset(request, ctx, cfg) {
           // Multi-range: cancel cached stream before buffering into RAM and fall through to upstream
           hit.body?.cancel?.().catch?.(() => {});
         } else {
-          const buf = new Uint8Array(await hit.arrayBuffer());
-          const sliced = buildCached206(buf, hit.headers);
-          if (sliced) return sliced;
+          const hitCl = Number(hit.headers.get('content-length') || 0);
+          if (cfg.maxCacheBytes && Number.isFinite(hitCl) && hitCl > cfg.maxCacheBytes) {
+            hit.body?.cancel?.().catch?.(() => {});
+          } else {
+            const buf = cfg.maxCacheBytes ? await readBoundedBytes(hit, cfg.maxCacheBytes) : new Uint8Array(await hit.arrayBuffer());
+            if (buf) {
+              const sliced = buildCached206(buf, hit.headers);
+              if (sliced) return sliced;
+            }
+          }
         }
       }
     } catch {}
   }
 
-  const fetchUpstream = async (forwardRange) => {
+  const fetchUpstream = async (forwardRange, keepTimer = false) => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 12000);
     try {
-      return await fetch(cfg.sourceUrl, {
+      const resp = await fetch(cfg.sourceUrl, {
         method: request.method,
         headers: forwardRange && cfg.acceptRanges && range ? { range } : {},
         signal: controller.signal,
       });
-    } finally {
+      if (!keepTimer) clearTimeout(timer);
+      return { resp, timer: keepTimer ? timer : null };
+    } catch (err) {
       clearTimeout(timer);
+      throw err;
     }
   };
 
@@ -354,95 +371,117 @@ async function proxyStaticAsset(request, ctx, cfg) {
   );
 
   let upstream;
+  let bodyTimer = null;
+  const clearBodyTimer = () => {
+    if (bodyTimer) {
+      clearTimeout(bodyTimer);
+      bodyTimer = null;
+    }
+  };
   try {
-    upstream = await fetchUpstream(!warmColdRange);
-  } catch {
-    return json({ error: cfg.errorMessage }, cfg.fallbackStatus, cfg.extraHeaders || {}, request);
-  }
-
-  if (warmColdRange && upstream.status === 200) {
-    const cl = Number(upstream.headers.get('content-length') || 0);
-    let buf = null;
-    if (Number.isFinite(cl) && cl > cfg.maxCacheBytes) {
-      upstream.body?.cancel?.().catch?.(() => {});
-    } else {
-      try {
-        buf = await readBoundedBytes(upstream, cfg.maxCacheBytes);
-      } catch {
-        return json({ error: cfg.errorMessage }, cfg.fallbackStatus, cfg.extraHeaders || {}, request);
-      }
-    }
-    if (buf !== null) {
-      const cacheHeaders = new Headers({
-        'content-type': cfg.contentType,
-        'cache-control': cfg.cacheControl,
-        'accept-ranges': 'bytes',
-        'content-length': String(buf.byteLength),
-        ...BASE_SEC_HEADERS,
-        ...cfg.extraHeaders,
-      });
-      if (cfg.contentDisposition) cacheHeaders.set('content-disposition', cfg.contentDisposition);
-      const etag = upstream.headers.get('etag');
-      if (etag) cacheHeaders.set('etag', etag);
-      const putPromise = Promise.resolve()
-        .then(() => edgeCache.put(cacheKey, new Response(buf, { status: 200, headers: cacheHeaders })))
-        .catch(() => {});
-      if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(putPromise);
-      else await putPromise;
-      const sliced = buildCached206(buf, cacheHeaders);
-      if (sliced) return sliced;
-    }
-    // Upstream exceeded maxCacheBytes: fall back to direct Range passthrough
     try {
-      upstream = await fetchUpstream(true);
+      const fetched = await fetchUpstream(!warmColdRange, warmColdRange);
+      upstream = fetched.resp;
+      bodyTimer = fetched.timer;
     } catch {
       return json({ error: cfg.errorMessage }, cfg.fallbackStatus, cfg.extraHeaders || {}, request);
     }
-  }
 
-  if (upstream.status === 416) {
-    upstream.body?.cancel?.().catch?.(() => {});
-    const cr = upstream.headers.get('content-range');
-    return new Response(null, {
-      status: 416,
-      headers: {
-        ...(cr ? { 'content-range': cr } : {}),
-        'cache-control': cfg.cacheControl,
-        ...BASE_SEC_HEADERS,
-        ...cfg.extraHeaders,
-      },
+    if (warmColdRange && upstream.status === 200) {
+      const cl = Number(upstream.headers.get('content-length') || 0);
+      let buf = null;
+      try {
+        if (Number.isFinite(cl) && cl > cfg.maxCacheBytes) {
+          upstream.body?.cancel?.().catch?.(() => {});
+        } else {
+          buf = await readBoundedBytes(upstream, cfg.maxCacheBytes);
+        }
+      } catch {
+        return json({ error: cfg.errorMessage }, cfg.fallbackStatus, cfg.extraHeaders || {}, request);
+      } finally {
+        clearBodyTimer();
+      }
+      if (buf !== null) {
+        const cacheHeaders = new Headers({
+          'content-type': cfg.contentType,
+          'cache-control': cfg.cacheControl,
+          'accept-ranges': 'bytes',
+          'content-length': String(buf.byteLength),
+          ...BASE_SEC_HEADERS,
+          ...cfg.extraHeaders,
+        });
+        if (cfg.contentDisposition) cacheHeaders.set('content-disposition', cfg.contentDisposition);
+        const etag = upstream.headers.get('etag');
+        if (etag) cacheHeaders.set('etag', etag);
+        const putPromise = Promise.resolve()
+          .then(() => edgeCache.put(cacheKey, new Response(buf, { status: 200, headers: cacheHeaders })))
+          .catch(() => {});
+        if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(putPromise);
+        else await putPromise;
+        const sliced = buildCached206(buf, cacheHeaders);
+        if (sliced) return sliced;
+      }
+      // Upstream exceeded maxCacheBytes: fall back to direct Range passthrough
+      try {
+        const fallback = await fetchUpstream(true, false);
+        upstream = fallback.resp;
+        if (fallback.timer) clearTimeout(fallback.timer);
+      } catch {
+        return json({ error: cfg.errorMessage }, cfg.fallbackStatus, cfg.extraHeaders || {}, request);
+      }
+    } else {
+      clearBodyTimer();
+    }
+
+    if (upstream.status === 416) {
+      upstream.body?.cancel?.().catch?.(() => {});
+      const cr = upstream.headers.get('content-range');
+      return new Response(null, {
+        status: 416,
+        headers: {
+          ...(cr ? { 'content-range': cr } : {}),
+          'cache-control': cfg.cacheControl,
+          ...BASE_SEC_HEADERS,
+          ...cfg.extraHeaders,
+        },
+      });
+    }
+    if (!upstream.ok && upstream.status !== 206) {
+      upstream.body?.cancel?.().catch?.(() => {});
+      return json({ error: cfg.errorMessage }, cfg.fallbackStatus, cfg.extraHeaders || {}, request);
+    }
+
+    const upstreamCt = upstream.headers.get('content-type') || '';
+    const resolvedCt = upstream.status === 206 && /^multipart\/byteranges\b/i.test(upstreamCt) ? upstreamCt : cfg.contentType;
+    const headers = new Headers({
+      'content-type': resolvedCt,
+      'cache-control': cfg.cacheControl,
+      ...BASE_SEC_HEADERS,
+      ...cfg.extraHeaders,
     });
-  }
-  if (!upstream.ok && upstream.status !== 206) {
-    upstream.body?.cancel?.().catch?.(() => {});
-    return json({ error: cfg.errorMessage }, cfg.fallbackStatus, cfg.extraHeaders || {}, request);
-  }
+    if (cfg.acceptRanges) headers.set('accept-ranges', 'bytes');
+    if (cfg.contentDisposition) headers.set('content-disposition', cfg.contentDisposition);
+    for (const h of ['content-length', 'content-range', 'etag']) {
+      const v = upstream.headers.get(h);
+      if (v) headers.set(h, v);
+    }
 
-  const upstreamCt = upstream.headers.get('content-type') || '';
-  const resolvedCt = upstream.status === 206 && /^multipart\/byteranges\b/i.test(upstreamCt) ? upstreamCt : cfg.contentType;
-  const headers = new Headers({
-    'content-type': resolvedCt,
-    'cache-control': cfg.cacheControl,
-    ...BASE_SEC_HEADERS,
-    ...cfg.extraHeaders,
-  });
-  if (cfg.acceptRanges) headers.set('accept-ranges', 'bytes');
-  if (cfg.contentDisposition) headers.set('content-disposition', cfg.contentDisposition);
-  for (const h of ['content-length', 'content-range', 'etag']) {
-    const v = upstream.headers.get(h);
-    if (v) headers.set(h, v);
+    clearBodyTimer();
+    const matched304 = !range && upstream.status === 200 && etagMatches(inm, headers.get('etag'));
+    const fullResp = new Response(request.method === 'HEAD' ? null : upstream.body, { status: upstream.status, headers });
+    const fullCl = Number(headers.get('content-length') || 0);
+    const fitsCache = !cfg.maxCacheBytes || !Number.isFinite(fullCl) || fullCl <= cfg.maxCacheBytes;
+    if (edgeCache && cacheKey && request.method === 'GET' && !range && upstream.status === 200 && fitsCache) {
+      const putPromise = Promise.resolve().then(() => edgeCache.put(cacheKey, matched304 ? fullResp : fullResp.clone())).catch(() => {});
+      if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(putPromise);
+      else await putPromise;
+    } else if (matched304) {
+      fullResp.body?.cancel?.().catch?.(() => {});
+    }
+    return matched304 ? new Response(null, { status: 304, headers }) : fullResp;
+  } finally {
+    clearBodyTimer();
   }
-
-  const matched304 = !range && upstream.status === 200 && etagMatches(inm, headers.get('etag'));
-  const fullResp = new Response(request.method === 'HEAD' ? null : upstream.body, { status: upstream.status, headers });
-  if (edgeCache && cacheKey && request.method === 'GET' && !range && upstream.status === 200) {
-    const putPromise = Promise.resolve().then(() => edgeCache.put(cacheKey, matched304 ? fullResp : fullResp.clone())).catch(() => {});
-    if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(putPromise);
-    else await putPromise;
-  } else if (matched304) {
-    fullResp.body?.cancel?.().catch?.(() => {});
-  }
-  return matched304 ? new Response(null, { status: 304, headers }) : fullResp;
 }
 
 async function exchangeTokenCached(verified, jwt, apiKey, secret) {
@@ -499,11 +538,25 @@ async function resolveAdminSession(request, env) {
 }
 
 const APP_HTML_MEMO = new Map();
+const PUBLIC_ROOT_HTML_MEMO = new Map();
 const HTML_ENC = new TextEncoder();
 
 async function renderAppHtmlEntry(clientId, defaultShop = '', managedPricingUrl = buildManagedPricingUrl(defaultShop), appHandle = DEFAULT_APP_HANDLE, includeAppBridge = true, noindex = false) {
   const key = `${clientId}|${defaultShop}|${managedPricingUrl}|${appHandle}|${includeAppBridge ? '1' : '0'}|${noindex ? '1' : '0'}`;
-  let entry = APP_HTML_MEMO.get(key);
+  const isDefaultRoot = defaultShop === '' && !includeAppBridge && !noindex;
+  if (isDefaultRoot) {
+    const rootHit = PUBLIC_ROOT_HTML_MEMO.get(key);
+    if (rootHit) return rootHit;
+    const html = renderAppHtml(clientId, defaultShop, managedPricingUrl, appHandle, includeAppBridge, noindex);
+    const bytes = HTML_ENC.encode(html);
+    const etag = `W/"${(await sha256Hex(bytes)).slice(0, 16)}"`;
+    const entry = { bytes, etag };
+    if (PUBLIC_ROOT_HTML_MEMO.size >= 8) PUBLIC_ROOT_HTML_MEMO.delete(PUBLIC_ROOT_HTML_MEMO.keys().next().value);
+    PUBLIC_ROOT_HTML_MEMO.set(key, entry);
+    return entry;
+  }
+  const cacheableShop = defaultShop === '' || isValidShopDomain(defaultShop);
+  let entry = cacheableShop ? APP_HTML_MEMO.get(key) : null;
   if (entry) {
     APP_HTML_MEMO.delete(key);
     APP_HTML_MEMO.set(key, entry);
@@ -513,8 +566,10 @@ async function renderAppHtmlEntry(clientId, defaultShop = '', managedPricingUrl 
   const bytes = HTML_ENC.encode(html);
   const etag = `W/"${(await sha256Hex(bytes)).slice(0, 16)}"`;
   entry = { bytes, etag };
-  if (APP_HTML_MEMO.size >= 64) APP_HTML_MEMO.delete(APP_HTML_MEMO.keys().next().value);
-  APP_HTML_MEMO.set(key, entry);
+  if (cacheableShop) {
+    if (APP_HTML_MEMO.size >= 64) APP_HTML_MEMO.delete(APP_HTML_MEMO.keys().next().value);
+    APP_HTML_MEMO.set(key, entry);
+  }
   return entry;
 }
 
@@ -715,10 +770,7 @@ async function handleRequest(request, env, ctx) {
       // Shopify Automated Check: top-level install with valid shop + cryptographically verified fresh hmac (non-embedded, no valid fresh session for this shop) immediately starts OAuth
       if (isValidShopDomain(shopParam) && url.searchParams.has('hmac') && !hasEmbedded) {
         const secret = String(env?.SHOPIFY_API_SECRET || '').trim();
-        const rawTs = url.searchParams.get('timestamp');
-        const reqTs = rawTs !== null ? Number(rawTs) : NaN;
-        const nowSec = Math.floor(Date.now() / 1000);
-        const validTs = rawTs !== null && /^\d+$/.test(rawTs) && Number.isSafeInteger(reqTs) && Math.abs(nowSec - reqTs) <= OAUTH_TS_WINDOW_SEC;
+        const { ok: validTs, reqTs } = isFreshOAuthTimestamp(url.searchParams);
         const validHmac = Boolean(secret && validTs) && (await verifyOAuthHmac(url.searchParams, secret));
         if (validHmac) {
           const sealedCookie = readCookie(request.headers.get('cookie') || '', SESSION_COOKIE_NAME);
@@ -727,7 +779,7 @@ async function handleRequest(request, env, ctx) {
           if (!freshSession) return startOAuthRedirect(url.origin, shopParam, clientId);
         }
       }
-      const safeDefault = /^[a-z0-9.-]+$/i.test(shopParam) ? shopParam : '';
+      const safeDefault = shopParam.length <= 253 && /^[a-z0-9.-]+$/i.test(shopParam) ? shopParam : '';
       const managedPricingUrl = buildManagedPricingUrl(shopParam, appHandle);
       const includeAppBridge = path !== '/' || Boolean(shopParam || hasEmbedded || url.searchParams.has('host'));
       const noindex = path !== '/' || url.searchParams.has('shop') || url.searchParams.has('host') || url.searchParams.has('embedded') || url.searchParams.has('id_token');
@@ -891,13 +943,21 @@ async function handleRequest(request, env, ctx) {
       const shop = normalizeShopParam(url.searchParams.get('shop'));
       if (!isValidShopDomain(shop)) return respond({ error: 'Invalid shop domain' }, 400);
       const secret = String(env?.SHOPIFY_API_SECRET || '').trim();
+      const testMode = env?.SHOPIFY_TEST_MODE === '1';
       const ok = await verifyOAuthHmac(url.searchParams, secret);
       if (!ok) return respond({ error: 'Invalid Shopify OAuth HMAC signature' }, 401);
+      if (!testMode && !isFreshOAuthTimestamp(url.searchParams).ok) {
+        return respond({ error: 'Expired or invalid Shopify OAuth timestamp' }, 401, { 'set-cookie': CLEAR_STATE_COOKIE });
+      }
       const reqState = url.searchParams.get('state') || '';
       const cookieState = readCookie(request.headers.get('cookie') || '', STATE_COOKIE_NAME);
       const code = url.searchParams.get('code') || '';
-      const isRealExchange = Boolean(code) && env?.SHOPIFY_TEST_MODE !== '1';
-      const statesMatch = Boolean(cookieState && reqState) && (await timingSafeEqualStrings(cookieState, reqState));
+      if (!testMode && !code) {
+        return respond({ error: 'Missing Shopify OAuth authorization code' }, 400, { 'set-cookie': CLEAR_STATE_COOKIE });
+      }
+      const isRealExchange = Boolean(code) && !testMode;
+      const expectedCookieState = reqState ? `${shop}:${reqState}` : '';
+      const statesMatch = Boolean(cookieState && expectedCookieState) && (await timingSafeEqualStrings(cookieState, expectedCookieState));
       if (isRealExchange ? !statesMatch : Boolean(cookieState || reqState) && !statesMatch) {
         return respond({ error: 'OAuth state mismatch' }, 403, { 'set-cookie': CLEAR_STATE_COOKIE });
       }

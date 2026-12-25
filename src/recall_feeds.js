@@ -51,6 +51,7 @@ async function fetchFeedWithRetry(url) {
 
 const MAX_FEED_BYTES = 2 * 1024 * 1024;
 const FEED_DEC = new TextDecoder();
+const FEED_ENC = new TextEncoder();
 
 async function readBoundedFeedJson(response, maxBytes = MAX_FEED_BYTES) {
   const cl = Number(response.headers?.get?.('content-length') || 0);
@@ -60,7 +61,7 @@ async function readBoundedFeedJson(response, maxBytes = MAX_FEED_BYTES) {
   }
   if (!response.body || typeof response.body.getReader !== 'function') {
     const txt = await response.text();
-    if (txt.length > maxBytes) throw new Error('Recall feed exceeds byte cap');
+    if (FEED_ENC.encode(txt).byteLength > maxBytes) throw new Error('Recall feed exceeds byte cap');
     return JSON.parse(txt);
   }
   const reader = response.body.getReader();
@@ -70,6 +71,7 @@ async function readBoundedFeedJson(response, maxBytes = MAX_FEED_BYTES) {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
+      if (!value?.byteLength) continue;
       total += value.byteLength;
       if (total > maxBytes) {
         await reader.cancel().catch(() => {});
@@ -77,6 +79,9 @@ async function readBoundedFeedJson(response, maxBytes = MAX_FEED_BYTES) {
       }
       chunks.push(value);
     }
+  } catch (err) {
+    await reader.cancel().catch(() => {});
+    throw err;
   } finally {
     reader.releaseLock?.();
   }
