@@ -9,12 +9,12 @@ export { fetchDirectGlobalRecalls, matchCatalogRecalls } from './recall_feeds.js
 
 const PUBLIC_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
 const BLOCKED_DOMAIN_SUFFIXES = [
-  '.local', '.internal', '.localhost', '.lan', '.arpa', '.eurocompliancestudio.com',
+  '.local', '.internal', '.intranet', '.corp', '.localhost', '.lan', '.arpa', '.eurocompliancestudio.com',
   '.nip.io', '.sslip.io', '.xip.io', '.localtest.me', '.lvh.me', '.vcap.me',
   '.traefik.me', '.localho.st', '.metadata.goog',
 ];
 const BLOCKED_EXACT_HOSTS = new Set([
-  'eurocompliancestudio.com', 'metadata.google.internal', 'metadata.goog',
+  'eurocompliancestudio.com', 'metadata.google.internal', 'metadata.goog', 'metadata.azure.com',
   'localtest.me', 'lvh.me', 'vcap.me', 'traefik.me', 'localho.st',
 ]);
 const DEFAULT_API_VERSION = '2026-10';
@@ -337,7 +337,7 @@ function storeLocation(block, domain) {
   const loc = block.match(/<loc>\s*([^<]+?)\s*<\/loc>/i)?.[1];
   if (!loc) return null;
   try {
-    const url = new URL(loc.replace(/&amp;|&#38;|&#x26;/gi, '&'));
+    const url = new URL(loc.replace(/&amp;|&#0*38;|&#x0*26;/gi, '&'));
     if (url.protocol !== 'https:' || url.port || url.username || url.password) return null;
     if (url.hostname.replace(/^www\./, '') !== domain.replace(/^www\./, '')) return null;
     return url;

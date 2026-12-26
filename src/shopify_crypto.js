@@ -137,11 +137,11 @@ function parseCleanHttpsUrl(raw) {
 }
 
 export async function verifySessionTokenJwtDetailed(jwt, apiKey, rawSecret, nowSec = Math.floor(Date.now() / 1000)) {
-  const secret = String(rawSecret || '').trim();
-  const cleanApiKey = String(apiKey || '').trim();
+  const secret = typeof rawSecret === 'string' ? rawSecret.trim() : '';
+  const cleanApiKey = typeof apiKey === 'string' ? apiKey.trim() : '';
   if (!secret) return { ok: false, reason: 'missing_secret' };
-  if (!jwt || !cleanApiKey) return { ok: false, reason: 'missing_token' };
-  const parts = String(jwt).trim().split('.');
+  if (typeof jwt !== 'string' || !jwt.trim() || !cleanApiKey) return { ok: false, reason: 'missing_token' };
+  const parts = jwt.trim().split('.');
   if (parts.length !== 3 || !parts.every((p) => B64URL_RE.test(p))) return { ok: false, reason: 'malformed_jwt' };
   const [hdrB64, payB64, sigB64] = parts;
   const sigBytes = base64UrlToBytes(sigB64);
@@ -194,8 +194,8 @@ export async function sealTokenCookie(payload, secret) {
 
 /** Open and verify an AES-GCM sealed cookie value; returns null on tamper or expiry. */
 export async function openTokenCookie(value, secret, nowSec = Math.floor(Date.now() / 1000)) {
-  if (!value || !secret) return null;
-  const parts = String(value).trim().split('.');
+  if (typeof value !== 'string' || typeof secret !== 'string' || !value || !secret) return null;
+  const parts = value.trim().split('.');
   if (parts.length !== 3 || parts[0] !== 'v1') return null;
   const iv = base64UrlToBytes(parts[1]);
   const cipher = base64UrlToBytes(parts[2]);

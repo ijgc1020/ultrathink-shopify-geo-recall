@@ -1020,3 +1020,36 @@ test('v1.8.10 P1-6: recall_feeds rejects 302 redirects, cf-mitigated challenge, 
     assert.ok(bySrc.US_CPSC.error.length > 0);
   }
 });
+
+test('v4 Arsenal: crypto non-string coercion guards, SSRF corporate/cloud parity & zero-padded sitemap &amp; entities', async (t) => {
+  const { openTokenCookie, verifySessionTokenJwtDetailed } = await import('./src/shopify_crypto.js');
+  assert.equal(await openTokenCookie({ toString: 1 }, 'test-secret-123456'), null);
+  const badJwt = await verifySessionTokenJwtDetailed({ toString: 1 }, 'client-id', 'test-secret-123456');
+  assert.equal(badJwt.ok, false);
+  for (const host of ['metadata.azure.com', 'foo.intranet', 'app.corp']) {
+    assert.throws(() => sanitizeStoreDomain(host), /Invalid public Shopify store domain/);
+  }
+  const seenUrls = [];
+  t.mock.method(globalThis, 'fetch', async (raw) => {
+    const u = String(raw);
+    seenUrls.push(u);
+    if (u.endsWith('/products.json?limit=25')) return new Response('not found', { status: 404 });
+    if (u.endsWith('/sitemap.xml')) {
+      return new Response(
+        '<?xml version="1.0"?><sitemapindex><sitemap><loc>https://fixture.myshopify.com/sitemap_products_1.xml?from=1&#038;to=25&#x0026;page=1</loc></sitemap></sitemapindex>',
+        { status: 200, headers: { 'content-type': 'application/xml' } },
+      );
+    }
+    if (u === 'https://fixture.myshopify.com/sitemap_products_1.xml?from=1&to=25&page=1') {
+      return new Response(
+        '<?xml version="1.0"?><urlset><url><loc>https://fixture.myshopify.com/products/entity-bottle</loc><image:title>Entity Bottle</image:title></url></urlset>',
+        { status: 200, headers: { 'content-type': 'application/xml' } },
+      );
+    }
+    return new Response(null, { status: 404 });
+  });
+  const res = await scanShopifyStore(shop);
+  assert.equal(seenUrls.includes('https://fixture.myshopify.com/sitemap_products_1.xml?from=1&to=25&page=1'), true, `Expected decoded zero-padded entity query in sitemap fetch, saw: ${JSON.stringify(seenUrls)}`);
+  assert.equal(res.catalog_source, 'sitemap_products_xml');
+  assert.equal(res.products_scanned, 1);
+});
