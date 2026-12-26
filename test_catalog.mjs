@@ -764,7 +764,7 @@ test('top-level crash guard logs sanitized 1-line JSON and returns safe 500 JSON
     assert(!entry.includes('\n'), 'Log entry must be single-line JSON');
     const parsed = JSON.parse(entry);
     assert.equal(parsed.event, 'unhandled_worker_error');
-    assert.equal(parsed.version, '1.8.10');
+    assert.equal(parsed.version, '1.8.11');
     assert(!entry.includes('shpat_supersecret'));
     assert(!entry.includes('topsecretcookie'));
     assert(!entry.includes('secret_query'));

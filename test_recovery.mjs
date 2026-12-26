@@ -325,17 +325,18 @@ test('sitemap decodes XML entities safely (amp last) and follows post-redirect s
     + '<image:title>Kids&apos; &quot;Blue &amp; Green&quot; &lt;Cup&gt; &#39;XL&#39; &amp;quot;</image:title></url></urlset>';
   t.mock.method(globalThis, 'fetch', async (raw) => {
     const u = new URL(raw);
-    if (u.hostname === 'fixture.example' && u.pathname === '/sitemap.xml') {
+    if (u.hostname === 'fixture.myshopify.com' && u.pathname === '/sitemap.xml') {
       return Response.redirect('https://custom.example/sitemap.xml', 301);
     }
     if (u.hostname === 'custom.example' && u.pathname === '/sitemap.xml') return new Response(indexXml);
     if (u.hostname === 'custom.example' && u.pathname === '/sitemap_products_1.xml') return new Response(prodXml);
     return failed(404);
   });
-  const d = await (await call()).json();
+  const d = await (await call('/api/scan?shop=fixture.myshopify.com')).json();
   assert.equal(d.catalog_source, 'sitemap_products_xml');
   assert.equal(d.products_scanned, 1);
   assert.equal(d.product_checks[0].title, `Kids' "Blue & Green" <Cup> 'XL' &quot;`);
+  assert(d.generated_llms_txt.includes('https://custom.example/products/mug'), 'Expected redirected custom host in generated_llms_txt');
 });
 
 test('public landing page exposes Shopify App Store install CTAs and safe un-installed plan routing', async () => {

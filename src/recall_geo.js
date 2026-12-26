@@ -1,5 +1,6 @@
 /** Shopify Storefront + Admin GraphQL /llms.txt AI-Shopping Generator & Direct EU GPSR / US CPSC / FR RappelConso Recall Shield. */
 
+import pkg from '../package.json' with { type: 'json' };
 import { readBoundedJson as readBoundedJsonCore } from './bounded_read.js';
 import { isValidShopDomain } from './shopify_crypto.js';
 
@@ -25,9 +26,17 @@ const MAX_MANIFEST_BYTES = 65_536;
 const MAX_LLMS_BYTES = 4096;
 const MAX_SITEMAP_BYTES = 131_072;
 const MAX_SITEMAP_PRODUCTS = 25;
+const PUBLIC_USER_AGENT = `Ultrathink Labs/${pkg.version} (+https://app.eurocompliancestudio.com)`;
 const DEC = new TextDecoder();
 
 const cancelBody = (resp) => resp?.body?.cancel?.().catch?.(() => {});
+
+function isStrictOk200(response) {
+  if (!response || response.status !== 200) return false;
+  if (response.headers?.has?.('content-range')) return false;
+  const cfMitigated = String(response.headers?.get?.('cf-mitigated') || '').trim().toLowerCase();
+  return cfMitigated !== 'challenge';
+}
 
 const ADMIN_PRODUCTS_QUERY = `query UltrathinkCatalogScan($after: String) {
   shop { currencyCode }
@@ -284,21 +293,34 @@ export function generateStoreLlmsTxt(domain, products) {
 }
 
 async function readBoundedText(resp, maxBytes) {
-  if (!resp?.body || typeof resp.body.getReader !== 'function') return (await resp.text()).slice(0, maxBytes);
+  if (!resp?.body || typeof resp.body.getReader !== 'function') {
+    const clRaw = resp?.headers?.get?.('content-length');
+    if (clRaw !== null && clRaw !== undefined && clRaw !== '') {
+      const cl = Number(clRaw);
+      if (Number.isFinite(cl) && cl > maxBytes) throw new Error('Response exceeds size limit');
+    }
+    const text = typeof resp?.text === 'function' ? await resp.text() : '';
+    return text.length > maxBytes ? text.slice(0, maxBytes) : text;
+  }
   const reader = resp.body.getReader();
   const chunks = [];
   let received = 0;
+  let done = false;
   try {
     while (received < maxBytes) {
-      const { done, value } = await reader.read();
-      if (done) break;
+      const step = await reader.read();
+      if (step.done) {
+        done = true;
+        break;
+      }
+      const value = step.value;
       if (!value?.byteLength) continue;
       const slice = value.byteLength > maxBytes - received ? value.subarray(0, maxBytes - received) : value;
       chunks.push(slice);
       received += slice.byteLength;
     }
   } finally {
-    reader.cancel().catch(() => {});
+    if (!done) await reader.cancel().catch(() => {});
     reader.releaseLock?.();
   }
   const merged = new Uint8Array(received);
@@ -315,31 +337,57 @@ function storeLocation(block, domain) {
   const loc = block.match(/<loc>\s*([^<]+?)\s*<\/loc>/i)?.[1];
   if (!loc) return null;
   try {
-    const url = new URL(loc.replace(/&amp;/g, '&'));
+    const url = new URL(loc.replace(/&amp;|&#38;|&#x26;/gi, '&'));
     if (url.protocol !== 'https:' || url.port || url.username || url.password) return null;
     if (url.hostname.replace(/^www\./, '') !== domain.replace(/^www\./, '')) return null;
     return url;
   } catch { return null; }
 }
 
-/** Follow only a product sitemap advertised by the same storefront. Keep bounded queries intact. */
-function productSitemapPath(xml, domain) {
+/** Follow only a product sitemap advertised by the same storefront. Keep bounded queries and canonical host intact. */
+function productSitemapTarget(xml, domain) {
   for (const [, block] of xml.matchAll(/<sitemap>([\s\S]*?)<\/sitemap>/gi)) {
     const url = storeLocation(block, domain);
     if (url && /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?sitemap_products_\d+\.xml$/i.test(url.pathname) && url.search.length <= 512) {
-      return url.pathname + url.search;
+      let host;
+      try {
+        host = sanitizeStoreDomain(url.hostname);
+      } catch {
+        continue;
+      }
+      if (host === url.hostname) return { host, path: url.pathname + url.search };
     }
   }
   return null;
 }
 
 function decodeXmlEntities(value) {
-  return value
-    .replace(/&apos;|&#39;/g, "'")
-    .replace(/&quot;/g, '"')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&amp;/g, '&');
+  return value.replace(/&(?:#([xX][0-9a-fA-F]+|[0-9]+)|apos|quot|lt|gt|amp);/g, (match, num) => {
+    if (num) {
+      const code = num[0] === 'x' || num[0] === 'X'
+        ? Number.parseInt(num.slice(1), 16)
+        : Number.parseInt(num, 10);
+      if (
+        !Number.isSafeInteger(code) ||
+        code < 0x09 ||
+        (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) ||
+        code === 0x7f ||
+        (code >= 0xd800 && code <= 0xdfff) ||
+        code > 0x10ffff
+      ) {
+        return match;
+      }
+      return String.fromCodePoint(code);
+    }
+    switch (match) {
+      case '&apos;': return "'";
+      case '&quot;': return '"';
+      case '&lt;': return '<';
+      case '&gt;': return '>';
+      case '&amp;': return '&';
+      default: return match;
+    }
+  });
 }
 
 function parseProductsFromSitemap(xml, domain) {
@@ -364,31 +412,37 @@ function parseProductsFromSitemap(xml, domain) {
 async function sitemapCatalog(domain, prodStatus) {
   const indexRes = await getPublicFile(domain, '/sitemap.xml', XML_ACCEPT).catch(() => null);
   const index = indexRes?.response;
-  const host = indexRes?.host || domain;
-  let path = '/sitemap_products_1.xml';
+  let finalHost = indexRes?.host || domain;
+  let target = { host: finalHost, path: '/sitemap_products_1.xml' };
   let products = [];
-  if (index?.ok) {
+  if (isStrictOk200(index)) {
     const xml = await readBoundedText(index, MAX_SITEMAP_BYTES).catch(() => '');
-    products = parseProductsFromSitemap(xml, host);
-    path = productSitemapPath(xml, host);
+    products = parseProductsFromSitemap(xml, finalHost);
+    target = productSitemapTarget(xml, finalHost);
   } else {
     cancelBody(index);
     if (![404, 410].includes(index?.status)) return null;
   }
-  if (!products.length && path) {
-    const sitemapRes = await getPublicFile(host, path, XML_ACCEPT).catch(() => null);
+  if (!products.length && target) {
+    const sitemapRes = await getPublicFile(target.host, target.path, XML_ACCEPT).catch(() => null);
     const sitemap = sitemapRes?.response;
-    if (!sitemap?.ok) {
+    if (!isStrictOk200(sitemap)) {
       cancelBody(sitemap);
       return null;
     }
-    const finalHost = sitemapRes?.host || host;
+    finalHost = sitemapRes?.host || target.host;
     products = parseProductsFromSitemap(await readBoundedText(sitemap, MAX_SITEMAP_BYTES).catch(() => ''), finalHost);
   }
-  return products.length ? { products, catalogSource: 'sitemap_products_xml', prodStatus } : null;
+  return products.length ? { products, catalogSource: 'sitemap_products_xml', prodStatus, host: finalHost } : null;
 }
 
-/** Storefront redirects may move between a custom domain and a Shopify domain. Revalidate every hop. */
+function isAllowedRedirectHost(fromHost, toHost) {
+  const fromApex = fromHost.replace(/^www\./, '');
+  const toApex = toHost.replace(/^www\./, '');
+  return fromApex === toApex || isValidShopDomain(fromHost) || isValidShopDomain(toHost);
+}
+
+/** Storefront redirects may move between apex/www or a custom domain and .myshopify.com. Revalidate every hop. */
 async function getPublicFile(domain, path, accept) {
   const signal = AbortSignal.timeout(UPSTREAM_FETCH_TIMEOUT_MS);
   let url = new URL('https://' + domain + path);
@@ -397,7 +451,7 @@ async function getPublicFile(domain, path, accept) {
       redirect: 'manual',
       signal,
       headers: {
-        'user-agent': 'Ultrathink Labs/1.8.10 (+https://app.eurocompliancestudio.com)',
+        'user-agent': PUBLIC_USER_AGENT,
         'accept-language': 'en-US,en;q=0.9',
         accept,
       },
@@ -406,8 +460,25 @@ async function getPublicFile(domain, path, accept) {
     cancelBody(response);
     const location = response.headers.get('location');
     if (!location) return null;
-    url = new URL(location, url);
-    if (url.protocol !== 'https:' || url.username || url.password || url.port || sanitizeStoreDomain(url.hostname) !== url.hostname) return null;
+    let nextUrl;
+    let nextHost;
+    try {
+      nextUrl = new URL(location, url);
+      nextHost = sanitizeStoreDomain(nextUrl.hostname);
+    } catch {
+      return null;
+    }
+    if (
+      nextUrl.protocol !== 'https:' ||
+      nextUrl.username ||
+      nextUrl.password ||
+      nextUrl.port ||
+      nextHost !== nextUrl.hostname ||
+      !isAllowedRedirectHost(url.hostname, nextHost)
+    ) {
+      return null;
+    }
+    url = nextUrl;
   }
   return null;
 }
@@ -434,11 +505,13 @@ async function fetchCatalog(domain, options) {
       });
     }
   }
-  const response = (await getPublicFile(domain, '/products.json?limit=' + PUBLIC_PRODUCT_LIMIT, 'application/json').catch(() => null))?.response;
+  const prodRes = await getPublicFile(domain, '/products.json?limit=' + PUBLIC_PRODUCT_LIMIT, 'application/json').catch(() => null);
+  const response = prodRes?.response;
+  const host = prodRes?.host || domain;
   const prodStatus = response?.status || 0;
-  if (prodStatus === 200 && !response.headers.has('content-range')) {
+  if (isStrictOk200(response)) {
     try {
-      const payload = JSON.parse(await readBoundedText(response, MAX_CATALOG_BYTES));
+      const payload = await readBoundedJson(response, MAX_CATALOG_BYTES);
       if (!payload?.error && !payload?.errors && !payload?.partial && Array.isArray(payload?.products)) {
         const rows = payload.products.slice(0, PUBLIC_PRODUCT_LIMIT);
         const products = rows.filter(validProduct)
@@ -447,36 +520,35 @@ async function fetchCatalog(domain, options) {
             variants: p.variants || [],
           }));
         if (products.length || !rows.length) {
-          return { products, catalogSource: 'products_json', prodStatus, skipped: rows.length - products.length };
+          return { products, catalogSource: 'products_json', prodStatus, skipped: rows.length - products.length, host };
         }
       }
     } catch { /* An unreadable feed cannot be counted as an empty catalog. */ }
   } else cancelBody(response);
   // An explicit denial or rate limit ends public discovery. Never probe another path on denial.
   if ([404, 410].includes(prodStatus)) {
-    const sitemap = await sitemapCatalog(domain, prodStatus);
+    const sitemap = await sitemapCatalog(host, prodStatus);
     if (sitemap) return sitemap;
   }
   return { products: [], catalogSource: 'none', prodStatus };
 }
 
-async function checkFile(domain, path, accept, maxBytes, valid) {
+async function checkFile(domain, path, accept, maxBytes, valid, { json = false } = {}) {
   const response = (await getPublicFile(domain, path, accept).catch(() => null))?.response;
-  if (!response?.ok) {
+  if (!isStrictOk200(response)) {
     cancelBody(response);
     return [404, 410].includes(response?.status) ? 'missing' : 'unavailable';
   }
   try {
-    const text = await readBoundedText(response, maxBytes);
-    return valid(text) ? 'found' : 'unrecognized';
-  } catch { return 'unavailable'; }
+    const value = json ? await readBoundedJson(response, maxBytes) : await readBoundedText(response, maxBytes);
+    return valid(value) ? 'found' : 'unrecognized';
+  } catch (err) {
+    return json && err instanceof SyntaxError ? 'unrecognized' : 'unavailable';
+  }
 }
 
-function validUcp(text) {
-  try {
-    const manifest = JSON.parse(text);
-    return Boolean(manifest?.ucp && typeof manifest.ucp === 'object' && !Array.isArray(manifest.ucp));
-  } catch { return false; }
+function validUcp(manifest) {
+  return Boolean(manifest?.ucp && typeof manifest.ucp === 'object' && !Array.isArray(manifest.ucp));
 }
 
 const STORE_META_CACHE = new Map();
@@ -516,10 +588,11 @@ export async function scanShopifyStore(rawDomain, options = {}, ctx = null) {
   }
   const cachedMeta = isProNextPage ? STORE_META_CACHE.get(domain) : null;
   const warmMeta = cachedMeta && cachedMeta.expMs > Date.now() ? cachedMeta : null;
+  const publicHost = catalog.host || domain;
   const [llms, ucp, { records, sources }] = await Promise.all([
-    warmMeta && warmMeta.llms !== 'unavailable' ? warmMeta.llms : checkFile(domain, '/llms.txt', 'text/plain,text/markdown', MAX_LLMS_BYTES,
+    warmMeta && warmMeta.llms !== 'unavailable' ? warmMeta.llms : checkFile(publicHost, '/llms.txt', 'text/plain,text/markdown', MAX_LLMS_BYTES,
       (text) => /^#\s+\S/m.test(text.trim()) && !/<(?:html|!doctype|head|body)\b/i.test(text.slice(0, 400))),
-    warmMeta && warmMeta.ucp !== 'unavailable' ? warmMeta.ucp : checkFile(domain, '/.well-known/ucp', 'application/json', MAX_MANIFEST_BYTES, validUcp),
+    warmMeta && warmMeta.ucp !== 'unavailable' ? warmMeta.ucp : checkFile(publicHost, '/.well-known/ucp', 'application/json', MAX_MANIFEST_BYTES, validUcp, { json: true }),
     recallSnapshot(ctx),
   ]);
   if (!isProNextPage && catalog.catalogSource === 'shopify_admin_graphql' && (llms !== 'unavailable' || ucp !== 'unavailable')) {
@@ -529,7 +602,8 @@ export async function scanShopifyStore(rawDomain, options = {}, ctx = null) {
   return buildScanReport({ domain, ...catalog, records, sources, llms, ucp });
 }
 
-export function buildScanReport({ domain, products, catalogSource, prodStatus, nextCursor, records, sources, llms, ucp, skipped = 0 }) {
+export function buildScanReport({ domain, host, products, catalogSource, prodStatus, nextCursor, records, sources, llms, ucp, skipped = 0 }) {
+  const linkDomain = host || domain;
   const alerts = matchCatalogRecalls(products, records);
   const alertCounts = new Int32Array(products.length);
   for (let i = 0; i < alerts.length; i++) alertCounts[alerts[i].product_index]++;
@@ -581,6 +655,6 @@ export function buildScanReport({ domain, products, catalogSource, prodStatus, n
     ai_shopping_geo_score: verifiedPoints,
     global_recalls_checked: records.length, recall_sources: sources,
     recall_alerts_count: alerts.length, recall_alerts: alerts,
-    generated_llms_txt: listed ? generateStoreLlmsTxt(domain, products) : '',
+    generated_llms_txt: listed ? generateStoreLlmsTxt(linkDomain, products) : '',
   };
 }

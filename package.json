@@ -1,6 +1,6 @@
 {
   "name": "ultrathink-shopify-geo-recall",
-  "version": "1.8.10",
+  "version": "1.8.11",
   "scripts": {
     "minify:ui": "node scripts/minify_ui.mjs",
     "check:ui": "node scripts/minify_ui.mjs --check",

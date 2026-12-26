@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import test from 'node:test';
 import worker, { parseByteRange } from './src/index.js';
 import { createRecallMatcher } from './src/recall_matcher.js';
-import { buildScanReport, fetchActiveAppSubscriptions, sanitizeStoreDomain } from './src/recall_geo.js';
+import { buildScanReport, fetchActiveAppSubscriptions, sanitizeStoreDomain, scanShopifyStore } from './src/recall_geo.js';
 import { sealTokenCookie, verifySessionTokenJwtDetailed } from './src/shopify_crypto.js';
 
 function mulberry32(seed) {
@@ -826,5 +826,304 @@ test('v4.0 P0 regression: getPublicFile sends explicit Ultrathink User-Agent hea
   assert.ok(seenHeaders.length >= 1, 'Expected at least one storefront fetch');
   for (const req of seenHeaders) {
     assert.match(req.ua, /^Ultrathink Labs\//, `Expected explicit Ultrathink User-Agent on ${req.url}, got: ${JSON.stringify(req.ua)}`);
+  }
+});
+
+test('v1.8.11 P0: getPublicFile preserves apex/www & myshopify redirect host in links/fallback and blocks arbitrary/private cross-domain hops', async (t) => {
+  const EXPECTED_UA = 'Ultrathink Labs/1.8.11 (+https://app.eurocompliancestudio.com)';
+  const seen = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const u = new URL(String(url));
+    if (u.hostname.includes('economie.gouv.fr') || u.hostname.includes('saferproducts.gov')) {
+      return Response.json([]);
+    }
+    seen.push({
+      href: u.href,
+      ua: init?.headers?.['user-agent'] || init?.headers?.['User-Agent'] || '',
+      lang: init?.headers?.['accept-language'] || '',
+      accept: init?.headers?.accept || '',
+    });
+    if (u.hostname === 'brand.example' && u.pathname === '/products.json') {
+      return Response.redirect('https://www.brand.example/products.json?limit=25', 301);
+    }
+    if (u.hostname === 'www.brand.example' && u.pathname === '/products.json') {
+      return Response.json({ products: [{ id: 1, handle: 'demo-mug', title: 'Demo Mug', vendor: 'Brand', variants: [] }] });
+    }
+    if (u.hostname === 'www.brand.example' && u.pathname === '/llms.txt') {
+      return new Response('# Brand Store\n- Mug\n', { status: 200 });
+    }
+    if (u.hostname === 'www.brand.example' && u.pathname === '/.well-known/ucp') {
+      return Response.json({ ucp: { version: '2026-08-25' } });
+    }
+    return new Response('not found', { status: 404 });
+  });
+  const report = await scanShopifyStore('brand.example');
+  assert.equal(report.products_scanned, 1);
+  assert.equal(report.llms_status, 'found');
+  assert.equal(report.ucp_status, 'found');
+  assert(report.generated_llms_txt.includes('https://www.brand.example/products/demo-mug'), 'Product links must preserve redirected www host');
+  assert(report.generated_llms_txt.includes('https://www.brand.example/sitemap.xml'), 'Sitemap link must preserve redirected www host');
+  assert(seen.some((r) => r.href === 'https://www.brand.example/llms.txt'), 'checkFile must reuse redirected host for /llms.txt');
+  assert(seen.some((r) => r.href === 'https://www.brand.example/.well-known/ucp'), 'checkFile must reuse redirected host for /.well-known/ucp');
+  for (const req of seen) {
+    assert.equal(req.ua, EXPECTED_UA);
+    assert.equal(req.lang, 'en-US,en;q=0.9');
+    assert.ok(req.accept);
+  }
+
+  // Redirect host preserved into sitemap fallback when redirected products.json returns 404
+  const fallbackHosts = [];
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const u = new URL(String(url));
+    if (u.hostname.includes('economie.gouv.fr') || u.hostname.includes('saferproducts.gov')) return Response.json([]);
+    fallbackHosts.push(`${u.hostname}${u.pathname}`);
+    if (u.hostname === 'shop-apex.example' && u.pathname === '/products.json') {
+      return Response.redirect('https://www.shop-apex.example/products.json', 301);
+    }
+    if (u.hostname === 'www.shop-apex.example' && u.pathname === '/products.json') {
+      return new Response('Not Found', { status: 404 });
+    }
+    if (u.hostname === 'www.shop-apex.example' && u.pathname === '/sitemap.xml') {
+      return new Response('<urlset><url><loc>https://www.shop-apex.example/products/cap</loc><image:title>Cap</image:title></url></urlset>');
+    }
+    return new Response('Not Found', { status: 404 });
+  });
+  const fb = await scanShopifyStore('shop-apex.example');
+  assert.equal(fb.catalog_source, 'sitemap_products_xml');
+  assert(fallbackHosts.includes('www.shop-apex.example/sitemap.xml'), 'Sitemap fallback must target redirected host directly');
+  assert(!fallbackHosts.includes('shop-apex.example/sitemap.xml'), 'Sitemap fallback must not re-hit pre-redirect apex host');
+
+  // Arbitrary cross-domain, private/SSRF, non-HTTPS, port, credential, and malformed redirects must all fail closed cleanly
+  const blockedTargets = [
+    'https://evil-third-party.example/products.json',
+    'https://127.0.0.1/products.json',
+    'https://internal.lan/products.json',
+    'https://app.eurocompliancestudio.com/health',
+    'http://www.brand.example/products.json',
+    'https://www.brand.example:8443/products.json',
+    'https://user:pass@www.brand.example/products.json',
+    'http://[invalid-location',
+  ];
+  for (const location of blockedTargets) {
+    let secondHop = false;
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      const u = new URL(String(url));
+      if (u.hostname === 'brand.example' && u.pathname === '/products.json') {
+        return new Response(null, { status: 302, headers: { location } });
+      }
+      secondHop = true;
+      return Response.json({ products: [{ id: 9, handle: 'leaked', title: 'Leaked', variants: [] }] });
+    });
+    const blocked = await scanShopifyStore('brand.example');
+    assert.equal(blocked.catalog_source, 'none', `Redirect to ${location} must be rejected`);
+    assert.equal(secondHop, false, `Must never follow blocked redirect target ${location}`);
+  }
+});
+
+test('v1.8.11 P1: strict HTTP 200 rejects 206, Content-Range, and cf-mitigated challenge on products.json, sitemapCatalog, and checkFile while canceling bodies', async (t) => {
+  const makeTrackedResponse = (bodyText, init) => {
+    let canceled = false;
+    const stream = new ReadableStream({
+      pull(controller) {
+        controller.enqueue(new TextEncoder().encode(bodyText));
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+    return { resp: new Response(stream, init), wasCanceled: () => canceled };
+  };
+
+  // 1) products.json rejects cf-mitigated: challenge on HTTP 200 and cancels stream
+  {
+    const tracked = makeTrackedResponse('{"products":[{"id":1,"handle":"x","title":"X"}]}', {
+      status: 200,
+      headers: { 'cf-mitigated': 'challenge', 'content-type': 'text/html' },
+    });
+    t.mock.method(globalThis, 'fetch', async () => tracked.resp);
+    const r = await scanShopifyStore('challenge-prod.example');
+    assert.equal(r.catalog_source, 'none');
+    assert.equal(tracked.wasCanceled(), true, 'products.json cf-mitigated challenge body must be canceled');
+  }
+
+  // 2) sitemapCatalog rejects 206, Content-Range, and cf-mitigated: challenge on both /sitemap.xml and child product sitemap
+  for (const badInit of [
+    { status: 206, headers: { 'content-type': 'application/xml' } },
+    { status: 200, headers: { 'content-range': 'bytes 0-50/100', 'content-type': 'application/xml' } },
+    { status: 200, headers: { 'cf-mitigated': 'Challenge', 'content-type': 'text/html' } },
+  ]) {
+    const xml = '<urlset><url><loc>https://sm.example/products/a</loc><image:title>A</image:title></url></urlset>';
+    const indexTracked = makeTrackedResponse(xml, badInit);
+    let childRequested = false;
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      const p = new URL(String(url)).pathname;
+      if (p === '/products.json') return new Response('', { status: 404 });
+      if (p === '/sitemap.xml') return indexTracked.resp;
+      if (p.includes('sitemap_products')) { childRequested = true; return new Response(xml, { status: 200 }); }
+      return new Response('', { status: 404 });
+    });
+    const r1 = await scanShopifyStore('sm.example');
+    assert.equal(r1.catalog_source, 'none', `sitemap.xml with ${JSON.stringify(badInit)} must fail closed`);
+    assert.equal(childRequested, false, `Rejected sitemap.xml (${JSON.stringify(badInit)}) must not probe child sitemap`);
+    assert.equal(indexTracked.wasCanceled(), true, `Rejected sitemap.xml body (${JSON.stringify(badInit)}) must be canceled`);
+
+    const childTracked = makeTrackedResponse(xml, badInit);
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      const p = new URL(String(url)).pathname;
+      if (p === '/products.json') return new Response('', { status: 404 });
+      if (p === '/sitemap.xml') {
+        return new Response('<sitemapindex><sitemap><loc>https://sm.example/sitemap_products_1.xml</loc></sitemap></sitemapindex>');
+      }
+      if (p === '/sitemap_products_1.xml') return childTracked.resp;
+      return new Response('', { status: 404 });
+    });
+    const r2 = await scanShopifyStore('sm.example');
+    assert.equal(r2.catalog_source, 'none', `child sitemap with ${JSON.stringify(badInit)} must fail closed`);
+    assert.equal(childTracked.wasCanceled(), true, `Rejected child sitemap body (${JSON.stringify(badInit)}) must be canceled`);
+  }
+
+  // 3) checkFile rejects 206, Content-Range, and cf-mitigated: challenge on /llms.txt and /.well-known/ucp
+  for (const badInit of [
+    { status: 206 },
+    { status: 200, headers: { 'content-range': 'bytes 0-10/20' } },
+    { status: 200, headers: { 'cf-mitigated': 'challenge' } },
+  ]) {
+    const llmsTracked = makeTrackedResponse('# Store\n- Item\n', badInit);
+    const ucpTracked = makeTrackedResponse('{"ucp":{"version":"2026-08-25"}}', badInit);
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      const u = new URL(String(url));
+      if (u.hostname.includes('economie.gouv.fr') || u.hostname.includes('saferproducts.gov')) return Response.json([]);
+      if (u.pathname === '/products.json') return Response.json({ products: [{ id: 1, handle: 'mug', title: 'Mug', variants: [] }] });
+      if (u.pathname === '/llms.txt') return llmsTracked.resp;
+      if (u.pathname === '/.well-known/ucp') return ucpTracked.resp;
+      return new Response('', { status: 404 });
+    });
+    const r = await scanShopifyStore('check.example');
+    assert.equal(r.llms_status, 'unavailable', `/llms.txt with ${JSON.stringify(badInit)} must be unavailable`);
+    assert.equal(r.ucp_status, 'unavailable', `/.well-known/ucp with ${JSON.stringify(badInit)} must be unavailable`);
+    assert.equal(llmsTracked.wasCanceled(), true, `/llms.txt body (${JSON.stringify(badInit)}) must be canceled`);
+    assert.equal(ucpTracked.wasCanceled(), true, `/.well-known/ucp body (${JSON.stringify(badInit)}) must be canceled`);
+  }
+});
+
+test('v1.8.11 P1: strict Content-Length pre-check on products.json & /.well-known/ucp, bounded prefix stream cancel on giant sitemap, numeric XML entities & www sitemap host', async (t) => {
+  // 1) products.json Content-Length > 4MB pre-check rejects before acquiring reader or reading a single byte and cancels stream
+  {
+    let pullCalls = 0;
+    let readerCalls = 0;
+    let canceled = false;
+    const stream = new ReadableStream({
+      pull() { pullCalls++; throw new Error('Stream must not be read when Content-Length exceeds cap'); },
+      cancel() { canceled = true; },
+    }, { highWaterMark: 0 });
+    const origGetReader = stream.getReader.bind(stream);
+    stream.getReader = (...args) => { readerCalls++; return origGetReader(...args); };
+    t.mock.method(globalThis, 'fetch', async () => new Response(stream, {
+      status: 200,
+      headers: { 'content-type': 'application/json', 'content-length': String(5 * 1024 * 1024) },
+    }));
+    const r = await scanShopifyStore('huge-prod.example');
+    assert.equal(r.catalog_source, 'none');
+    assert.equal(readerCalls, 0, 'Content-Length pre-check must reject products.json before calling getReader()');
+    assert.equal(pullCalls, 0, 'Content-Length pre-check must reject products.json before pulling any bytes');
+    assert.equal(canceled, true, 'Oversize products.json stream must be canceled');
+  }
+
+  // 2) /.well-known/ucp Content-Length > 64KB rejects with 0 reads -> unavailable; non-JSON HTML -> unrecognized
+  {
+    let ucpPulls = 0;
+    let ucpReaders = 0;
+    let ucpCanceled = false;
+    const ucpStream = new ReadableStream({
+      pull() { ucpPulls++; throw new Error('Stream must not be read'); },
+      cancel() { ucpCanceled = true; },
+    }, { highWaterMark: 0 });
+    const origUcpReader = ucpStream.getReader.bind(ucpStream);
+    ucpStream.getReader = (...args) => { ucpReaders++; return origUcpReader(...args); };
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      const u = new URL(String(url));
+      if (u.hostname.includes('economie.gouv.fr') || u.hostname.includes('saferproducts.gov')) return Response.json([]);
+      if (u.pathname === '/products.json') return Response.json({ products: [{ id: 1, handle: 'mug', title: 'Mug', variants: [] }] });
+      if (u.pathname === '/.well-known/ucp') {
+        return new Response(ucpStream, { status: 200, headers: { 'content-length': String(100_000) } });
+      }
+      return new Response('', { status: 404 });
+    });
+    const rBig = await scanShopifyStore('big-ucp.example');
+    assert.equal(rBig.ucp_status, 'unavailable');
+    assert.equal(ucpReaders, 0);
+    assert.equal(ucpPulls, 0);
+    assert.equal(ucpCanceled, true);
+
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      const u = new URL(String(url));
+      if (u.hostname.includes('economie.gouv.fr') || u.hostname.includes('saferproducts.gov')) return Response.json([]);
+      if (u.pathname === '/products.json') return Response.json({ products: [{ id: 1, handle: 'mug', title: 'Mug', variants: [] }] });
+      if (u.pathname === '/.well-known/ucp') return new Response('<html>Not JSON</html>', { status: 200 });
+      return new Response('', { status: 404 });
+    });
+    const rHtml = await scanShopifyStore('html-ucp.example');
+    assert.equal(rHtml.ucp_status, 'unrecognized', 'Non-JSON 200 at /.well-known/ucp must remain unrecognized');
+  }
+
+  // 3) Giant >128KB streamed sitemap parses prefix cleanly, cancels stream, decodes numeric decimal & hex XML entities safely, and preserves www sitemap host without extra redirect hop
+  {
+    const requestedUrls = [];
+    let sitemapChunksPulled = 0;
+    let sitemapCanceled = false;
+    let sitemapCancelAwaited = false;
+    const prefixXml = '<urlset><url><loc>https://www.entity-shop.example/products/tea-cup</loc>'
+      + '<image:title>Ben&#8217;s &#x2019;Tea&#x2019; &#x27;Oolong&#x27; &#34;Cup&#34; &#38; &#x1F375; &amp;#8217; &#38;quot; &#55296; &#xDFFF; &#x110000; &#0;</image:title></url>';
+    const fillerChunk = new TextEncoder().encode('<!-- ' + 'x'.repeat(32_760) + ' -->');
+    const bigSitemapStream = new ReadableStream({
+      pull(controller) {
+        sitemapChunksPulled++;
+        if (sitemapChunksPulled === 1) {
+          controller.enqueue(new TextEncoder().encode(prefixXml));
+        } else if (sitemapChunksPulled <= 20) {
+          controller.enqueue(fillerChunk);
+        } else {
+          controller.enqueue(new TextEncoder().encode('</urlset>'));
+          controller.close();
+        }
+      },
+      async cancel() {
+        sitemapCanceled = true;
+        await new Promise((resolve) => setTimeout(resolve, 15));
+        sitemapCancelAwaited = true;
+      },
+    });
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      const u = new URL(String(url));
+      if (u.hostname.includes('economie.gouv.fr') || u.hostname.includes('saferproducts.gov')) return Response.json([]);
+      requestedUrls.push(u.href);
+      if (u.pathname === '/products.json') return new Response('', { status: 404 });
+      if (u.hostname === 'entity-shop.example' && u.pathname === '/sitemap.xml') {
+        return new Response('<sitemapindex><sitemap><loc>https://www.entity-shop.example/sitemap_products_1.xml?from=1&amp;to=50</loc></sitemap></sitemapindex>');
+      }
+      if (u.hostname === 'www.entity-shop.example' && u.pathname === '/sitemap_products_1.xml') {
+        return new Response(bigSitemapStream, { status: 200, headers: { 'content-type': 'application/xml' } });
+      }
+      return new Response('', { status: 404 });
+    });
+    const r = await scanShopifyStore('entity-shop.example');
+    assert.equal(r.catalog_source, 'sitemap_products_xml');
+    assert.equal(r.products_scanned, 1);
+    assert.equal(
+      r.product_checks[0].title,
+      `Ben\u2019s \u2019Tea\u2019 'Oolong' "Cup" & \u{1F375} &#8217; &quot; &#55296; &#xDFFF; &#x110000; &#0;`,
+    );
+    assert.equal(sitemapCanceled, true, 'Giant >128KB sitemap stream must be canceled after bounded prefix read');
+    assert.equal(sitemapCancelAwaited, true, 'readBoundedText must await reader.cancel() before releasing lock and returning');
+    assert(sitemapChunksPulled < 10, `Expected bounded prefix read (<10 chunks), pulled ${sitemapChunksPulled}`);
+    assert(
+      requestedUrls.includes('https://www.entity-shop.example/sitemap_products_1.xml?from=1&to=50'),
+      'productSitemapTarget must preserve www host directly without extra apex redirect hop',
+    );
+    assert(
+      !requestedUrls.some((x) => x.startsWith('https://entity-shop.example/sitemap_products_1.xml')),
+      'Must not hit apex host for child sitemap when sitemap index advertised www host',
+    );
+    assert(r.generated_llms_txt.includes('https://www.entity-shop.example/products/tea-cup'));
   }
 });

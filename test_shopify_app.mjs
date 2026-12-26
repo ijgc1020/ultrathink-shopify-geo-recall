@@ -139,7 +139,7 @@ assert.equal(hResp.headers.get('access-control-allow-origin'), null, 'Untrusted/
 assert.equal(hResp.headers.get('vary'), 'Origin');
 const h = await hResp.json();
 assert.equal(h.status, 'ok');
-assert.equal(h.version, '1.8.10');
+assert.equal(h.version, '1.8.11');
 // Webhook 405 must emit RFC 9110 Allow: POST + COOP, while embedded /app omits COOP so Shopify Admin iframe stays intact
 const wh405 = await call('/webhooks/compliance', { method: 'GET' });
 assert.equal(wh405.status, 405);
@@ -949,4 +949,4 @@ await withMockFetch(
   },
 );
 
-console.log(`PASS Shopify GEO & Recall Shield v1.8.10 (${LIVE_NETWORK ? 'LIVE' : 'OFFLINE'}): CSP+HSTS+CORS+COOP+Allow405+SEO=PASS, AppBridge=PASS, ManagedPricing=PASS, JWT+AESGCM+CSRF=PASS, GDPR=200/401/405/413, GTINMatch=PASS, BillingAuth+SubMocks=PASS, StaticCache=200/304, SitemapCap=25, StoreScan=${scan.products_scanned} products, Recalls=${scan.global_recalls_checked}`);
+console.log(`PASS Shopify GEO & Recall Shield v1.8.11 (${LIVE_NETWORK ? 'LIVE' : 'OFFLINE'}): CSP+HSTS+CORS+COOP+Allow405+SEO=PASS, AppBridge=PASS, ManagedPricing=PASS, JWT+AESGCM+CSRF=PASS, GDPR=200/401/405/413, GTINMatch=PASS, BillingAuth+SubMocks=PASS, StaticCache=200/304, SitemapCap=25, StoreScan=${scan.products_scanned} products, Recalls=${scan.global_recalls_checked}`);
