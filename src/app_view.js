@@ -24,9 +24,11 @@ const UI_ICON_PATHS = {
   spinner: '<path d="M12 3a9 9 0 1 1-6.36 2.64"/>',
 };
 
-const SVG_SPRITE = '<svg hidden aria-hidden="true">'
-  + Object.entries(UI_ICON_PATHS).map(([id, body]) => `<symbol id="i-${id}" viewBox="0 0 24 24">${body}</symbol>`).join('')
-  + '</svg>';
+function buildSvgSprite() {
+  return '<svg hidden aria-hidden="true">'
+    + Object.entries(UI_ICON_PATHS).map(([id, body]) => `<symbol id="i-${id}" viewBox="0 0 24 24">${body}</symbol>`).join('')
+    + '</svg>';
+}
 
 function uiIcon(name, cls = 'ico') {
   return `<svg class="${cls}" aria-hidden="true"><use href="#i-${name}"/></svg>`;
@@ -79,9 +81,27 @@ function sampleScan() {
   }), scanned_at: null, sample: true };
 }
 
-const LABEL_ART = labelArt();
-const DEMO_JSON = safeInlineJson(sampleScan());
-const CSV_SCRIPT = `const csvMatcher=(${createRecallMatcher.toString()})();\n${merchantCsvClient}`;
+let _svgSprite = null;
+let _labelArt = null;
+let _demoJson = null;
+let _csvScript = null;
+
+function getViewAssets(needCsv) {
+  if (_svgSprite === null) {
+    _svgSprite = buildSvgSprite();
+    _labelArt = labelArt();
+    _demoJson = safeInlineJson(sampleScan());
+  }
+  if (needCsv && _csvScript === null) {
+    _csvScript = `const csvMatcher=(${createRecallMatcher.toString()})();\n${merchantCsvClient}`;
+  }
+  return {
+    svgSprite: _svgSprite,
+    labelArt: _labelArt,
+    demoJson: _demoJson,
+    csvScript: needCsv ? _csvScript : '',
+  };
+}
 
 const PAGE_TITLE = 'GEO &amp; Recall Shield for Shopify · Ultrathink Labs';
 const PAGE_DESC = 'Check Shopify product data against a sample of French and US recall notices. Review product listings and download an llms.txt draft.';
@@ -94,6 +114,7 @@ const csvPanel = `<details id="csvReview"><summary>Check a Shopify CSV on this d
   + `</div></details>`;
 
 export function renderAppHtml(clientId, defaultShop, pricingUrl, appHandle, includeAppBridge = true, noindex = false) {
+  const { svgSprite, labelArt: cachedLabelArt, demoJson, csvScript } = getViewAssets(!includeAppBridge);
   const safeAppHandle = String(appHandle || DEFAULT_APP_HANDLE).trim().replace(/[^a-z0-9-]/gi, '') || DEFAULT_APP_HANDLE;
   const escAttr = (v) => String(v || '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const safeClientId = escAttr(clientId);
@@ -141,7 +162,7 @@ export function renderAppHtml(clientId, defaultShop, pricingUrl, appHandle, incl
     + `<meta name="shopify-api-key" content="${safeClientId}" />${appBridgeTag}`
     + `<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23101615'/%3E%3Cpath d='M16 5.5 25 9.2v6.6c0 5.4-3.8 9.6-9 10.7-5.2-1.1-9-5.3-9-10.7V9.2L16 5.5z' fill='none' stroke='%236ce2b4' stroke-width='2.2'/%3E%3Cpath d='m12.3 16.2 2.5 2.5 5-5.2' fill='none' stroke='white' stroke-width='2.2'/%3E%3C/svg%3E" />`
     + `<title>${PAGE_TITLE}</title><meta name="description" content="${PAGE_DESC}" />${seoMeta}`
-    + `<style>${appStyle}</style></head><body>${SVG_SPRITE}`
+    + `<style>${appStyle}</style></head><body>${svgSprite}`
     + `<a class="skip" href="#main">Skip to catalog scanner</a>`
     + `<div class="wrap"><header class="bar header">`
     + `<div class="brand">${uiIcon('shield','ico-lg')}Ultrathink Labs<small>Shopify</small></div>`
@@ -149,7 +170,7 @@ export function renderAppHtml(clientId, defaultShop, pricingUrl, appHandle, incl
     + `</header><main id="main"><div class="hero"><div class="hero-copy">`
     + `<h1>GEO &amp; Recall Shield</h1>`
     + `<p>Screen Shopify products for possible recalls, check what shopping assistants can read and build an <code>llms.txt</code> catalog.</p>${heroInstallCta}`
-    + `</div>${LABEL_ART}</div>`
+    + `</div>${cachedLabelArt}</div>`
     + `<section class="panel" aria-label="Catalog scanner">`
     + `<form id="scanForm" class="scan" onsubmit="handleScanSubmit(event)" novalidate>`
     + `<label for="shop">Shopify store domain</label>`
@@ -199,6 +220,6 @@ export function renderAppHtml(clientId, defaultShop, pricingUrl, appHandle, incl
     + `<button class="btn primary" type="submit">${dialogSubmitLabel} ${uiIcon('external','ico-xs')}</button></div>`
     + `</form>${dialogAlt}</dialog>`
     + `<div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true"></div>`
-    + `<script>const APP_HANDLE=${safeInlineJson(safeAppHandle)};const IS_EMBEDDED_APP=${includeAppBridge ? 'true' : 'false'};const SHOPIFY_APP_URL=${safeInlineJson(listingUrl)};let managedPricingUrl=${safeInlineJson(pricingUrl)};const demo=${DEMO_JSON};${includeAppBridge ? '' : CSV_SCRIPT + '\n'}${appClient}</script>`
+    + `<script>const APP_HANDLE=${safeInlineJson(safeAppHandle)};const IS_EMBEDDED_APP=${includeAppBridge ? 'true' : 'false'};const SHOPIFY_APP_URL=${safeInlineJson(listingUrl)};let managedPricingUrl=${safeInlineJson(pricingUrl)};const demo=${demoJson};${includeAppBridge ? '' : csvScript + '\n'}${appClient}</script>`
     + `</body></html>`;
 }

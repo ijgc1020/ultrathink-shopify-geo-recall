@@ -1,7 +1,6 @@
 import pkg from '../package.json' with { type: 'json' };
 import { readBoundedBytes } from './bounded_read.js';
 import { recallSnapshot } from './recall_feeds.js';
-import { renderAppHtml } from './app_view.js';
 /** Ultrathink GEO & Recall Shield — Production Cloudflare Worker Shopify App (0% Rev Share <$1M). */
 
 import {
@@ -11,6 +10,7 @@ import {
   exchangeOAuthCode,
   exchangeShopifySessionToken,
   fetchActiveAppSubscriptions,
+  sanitizeStoreDomain,
   scanShopifyStore,
 } from './recall_geo.js';
 import {
@@ -38,6 +38,11 @@ const TOKEN_EXCHANGE_TTL_MS = 50_000;
 const MAX_TOKEN_CACHE = 64;
 const MAX_WEBHOOK_BYTES = 262_144;
 const MAX_VIDEO_CACHE_BYTES = 2 * 1024 * 1024;
+const PROXY_HEADER_TIMEOUT_MS = 12_000;
+const PROXY_BODY_TIMEOUT_MS = 30_000;
+const PUBLIC_SCAN_TTL_SEC = 180;
+const PUBLIC_SCAN_TTL_MS = PUBLIC_SCAN_TTL_SEC * 1000;
+const PUBLIC_SCAN_CACHE_MAX = 64;
 const OAUTH_TS_WINDOW_SEC = 300;
 const PUBLIC_ROOT_CACHE_CONTROL = 'public, max-age=300, s-maxage=3600, stale-while-revalidate=86400, stale-if-error=86400';
 const CLEAR_STATE_COOKIE = `${STATE_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`;
@@ -292,6 +297,76 @@ export function parseByteRange(header, total) {
 
 const BYTES_RANGE_SYNTAX_RE = /^bytes=(?:\d+-\d*|-\d+)(?:\s*,\s*(?:\d+-\d*|-\d+))*$/i;
 
+function withBodyStreamTimeout(body, controller, timeoutMs = PROXY_BODY_TIMEOUT_MS) {
+  if (!body || typeof body.getReader !== 'function') return body;
+  let reader = null;
+  let timer = null;
+  let finished = false;
+  const clear = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+  const cleanup = () => {
+    finished = true;
+    clear();
+    try { reader?.releaseLock?.(); } catch {}
+    reader = null;
+  };
+  return new ReadableStream({
+    async pull(streamCtrl) {
+      if (finished) return;
+      if (!reader) reader = body.getReader();
+      if (timer === null) {
+        timer = setTimeout(() => {
+          timer = null;
+          if (finished) return;
+          finished = true;
+          controller?.abort?.();
+          const activeReader = reader;
+          reader = null;
+          activeReader?.cancel?.().catch?.(() => {}).finally(() => {
+            try { activeReader?.releaseLock?.(); } catch {}
+          });
+          try { streamCtrl.error(new Error('Upstream asset stream timed out')); } catch {}
+        }, timeoutMs);
+      }
+      try {
+        while (!finished) {
+          const { done, value } = await reader.read();
+          if (finished) return;
+          if (done) {
+            cleanup();
+            streamCtrl.close();
+            return;
+          }
+          if (value?.byteLength) {
+            streamCtrl.enqueue(value);
+            return;
+          }
+        }
+      } catch (err) {
+        if (finished) return;
+        cleanup();
+        try { streamCtrl.error(err); } catch {}
+      }
+    },
+    async cancel(reason) {
+      const activeReader = reader;
+      finished = true;
+      clear();
+      reader = null;
+      if (activeReader) {
+        await activeReader.cancel(reason).catch(() => {});
+        try { activeReader.releaseLock?.(); } catch {}
+      } else {
+        await body.cancel?.(reason).catch?.(() => {});
+      }
+    },
+  }, { highWaterMark: 0 });
+}
+
 async function proxyStaticAsset(request, ctx, cfg) {
   const range = request.headers.get('range');
   const validRangeSyntax = Boolean(range && BYTES_RANGE_SYNTAX_RE.test(range.trim()));
@@ -354,7 +429,7 @@ async function proxyStaticAsset(request, ctx, cfg) {
 
   const fetchUpstream = async (forwardRange, keepTimer = false) => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12000);
+    const timer = setTimeout(() => controller.abort(), PROXY_HEADER_TIMEOUT_MS);
     try {
       const resp = await fetch(cfg.sourceUrl, {
         method: request.method,
@@ -362,7 +437,7 @@ async function proxyStaticAsset(request, ctx, cfg) {
         signal: controller.signal,
       });
       if (!keepTimer) clearTimeout(timer);
-      return { resp, timer: keepTimer ? timer : null };
+      return { resp, controller, timer: keepTimer ? timer : null };
     } catch (err) {
       clearTimeout(timer);
       throw err;
@@ -375,6 +450,7 @@ async function proxyStaticAsset(request, ctx, cfg) {
   );
 
   let upstream;
+  let upstreamController = null;
   let bodyTimer = null;
   const clearBodyTimer = () => {
     if (bodyTimer) {
@@ -386,6 +462,7 @@ async function proxyStaticAsset(request, ctx, cfg) {
     try {
       const fetched = await fetchUpstream(!warmColdRange, warmColdRange);
       upstream = fetched.resp;
+      upstreamController = fetched.controller;
       bodyTimer = fetched.timer;
     } catch {
       return json({ error: cfg.errorMessage }, cfg.fallbackStatus, cfg.extraHeaders || {}, request);
@@ -429,6 +506,7 @@ async function proxyStaticAsset(request, ctx, cfg) {
       try {
         const fallback = await fetchUpstream(true, false);
         upstream = fallback.resp;
+        upstreamController = fallback.controller;
       } catch {
         return json({ error: cfg.errorMessage }, cfg.fallbackStatus, cfg.extraHeaders || {}, request);
       }
@@ -471,17 +549,21 @@ async function proxyStaticAsset(request, ctx, cfg) {
 
     clearBodyTimer();
     const matched304 = !range && upstream.status === 200 && etagMatches(inm, headers.get('etag'));
-    const fullResp = new Response(request.method === 'HEAD' ? null : upstream.body, { status: upstream.status, headers });
     const maxCacheBytes = cfg.maxCacheBytes ?? MAX_VIDEO_CACHE_BYTES;
-    const rawCl = fullResp.headers.get('content-length');
+    const rawCl = headers.get('content-length');
     const fullCl = rawCl !== null && /^\d+$/.test(rawCl.trim()) ? Number(rawCl) : NaN;
     const fitsCache = Number.isFinite(fullCl) && fullCl > 0 && fullCl <= maxCacheBytes;
-    if (edgeCache && cacheKey && request.method === 'GET' && !range && upstream.status === 200 && fitsCache) {
+    const shouldCache = Boolean(edgeCache && cacheKey && request.method === 'GET' && !range && upstream.status === 200 && fitsCache);
+    if (request.method === 'HEAD' || (matched304 && !shouldCache)) {
+      upstream.body?.cancel?.().catch?.(() => {});
+      return new Response(null, { status: matched304 ? 304 : upstream.status, headers });
+    }
+    const guardedBody = withBodyStreamTimeout(upstream.body, upstreamController, cfg.bodyTimeoutMs ?? PROXY_BODY_TIMEOUT_MS);
+    const fullResp = new Response(guardedBody, { status: upstream.status, headers });
+    if (shouldCache) {
       const putPromise = Promise.resolve().then(() => edgeCache.put(cacheKey, matched304 ? fullResp : fullResp.clone())).catch(() => {});
       if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(putPromise);
       else await putPromise;
-    } else if (matched304) {
-      fullResp.body?.cancel?.().catch?.(() => {});
     }
     return matched304 ? new Response(null, { status: 304, headers }) : fullResp;
   } finally {
@@ -542,9 +624,51 @@ async function resolveAdminSession(request, env) {
   return null;
 }
 
+const PUBLIC_SCAN_CACHE = new Map();
+
+function isCacheablePublicScan(res) {
+  if (!res || typeof res !== 'object') return false;
+  if (res.authenticated_admin || res.error) return false;
+  if (res.catalog_status === 'unavailable' || res.catalog_status === 'empty') return false;
+  if (!(res.products_scanned > 0)) return false;
+  if (res.readiness?.partial) return false;
+  if (!Array.isArray(res.recall_sources) || res.recall_sources.length === 0) return false;
+  if (res.recall_sources.some((s) => !s || s.available !== true || s.degraded === true || s.stale === true)) return false;
+  return true;
+}
+
+function getPublicScanL1(domain, now) {
+  const entry = PUBLIC_SCAN_CACHE.get(domain);
+  if (!entry) return null;
+  if (entry.expMs <= now) {
+    PUBLIC_SCAN_CACHE.delete(domain);
+    return null;
+  }
+  PUBLIC_SCAN_CACHE.delete(domain);
+  PUBLIC_SCAN_CACHE.set(domain, entry);
+  return entry.data;
+}
+
+function setPublicScanL1(domain, data, now, expMs = now + PUBLIC_SCAN_TTL_MS) {
+  if (expMs <= now) return;
+  if (PUBLIC_SCAN_CACHE.size >= PUBLIC_SCAN_CACHE_MAX) {
+    for (const [k, v] of PUBLIC_SCAN_CACHE) if (v.expMs <= now) PUBLIC_SCAN_CACHE.delete(k);
+    if (PUBLIC_SCAN_CACHE.size >= PUBLIC_SCAN_CACHE_MAX) PUBLIC_SCAN_CACHE.delete(PUBLIC_SCAN_CACHE.keys().next().value);
+  }
+  PUBLIC_SCAN_CACHE.set(domain, { data, expMs });
+}
+
 const APP_HTML_MEMO = new Map();
 const PUBLIC_ROOT_HTML_MEMO = new Map();
 const HTML_ENC = new TextEncoder();
+let _renderAppHtml = null;
+
+async function getRenderAppHtml() {
+  if (!_renderAppHtml) {
+    ({ renderAppHtml: _renderAppHtml } = await import('./app_view.js'));
+  }
+  return _renderAppHtml;
+}
 
 async function renderAppHtmlEntry(clientId, defaultShop = '', managedPricingUrl = buildManagedPricingUrl(defaultShop), appHandle = DEFAULT_APP_HANDLE, includeAppBridge = true, noindex = false) {
   const key = `${clientId}|${defaultShop}|${managedPricingUrl}|${appHandle}|${includeAppBridge ? '1' : '0'}|${noindex ? '1' : '0'}`;
@@ -552,6 +676,7 @@ async function renderAppHtmlEntry(clientId, defaultShop = '', managedPricingUrl 
   if (isDefaultRoot) {
     const rootHit = PUBLIC_ROOT_HTML_MEMO.get(key);
     if (rootHit) return rootHit;
+    const renderAppHtml = await getRenderAppHtml();
     const html = renderAppHtml(clientId, defaultShop, managedPricingUrl, appHandle, includeAppBridge, noindex);
     const bytes = HTML_ENC.encode(html);
     const etag = `W/"${(await sha256Hex(bytes)).slice(0, 16)}"`;
@@ -567,6 +692,7 @@ async function renderAppHtmlEntry(clientId, defaultShop = '', managedPricingUrl 
     APP_HTML_MEMO.set(key, entry);
     return entry;
   }
+  const renderAppHtml = await getRenderAppHtml();
   const html = renderAppHtml(clientId, defaultShop, managedPricingUrl, appHandle, includeAppBridge, noindex);
   const bytes = HTML_ENC.encode(html);
   const etag = `W/"${(await sha256Hex(bytes)).slice(0, 16)}"`;
@@ -855,10 +981,57 @@ async function handleRequest(request, env, ctx) {
             }, 402);
           }
           const res = await scanShopifyStore(shopTarget, { accessToken: session.accessToken, apiVersion, after }, ctx);
-          return respond(res, res.catalog_status === 'unavailable' ? 503 : 200);
+          return respond(res, res.catalog_status === 'unavailable' ? 503 : 200, { 'x-ultrathink-cache': 'MISS' });
+        }
+        const isPublicScan = !session?.accessToken && url.searchParams.get('scope') !== 'admin';
+        if (isPublicScan) {
+          const canonicalDomain = sanitizeStoreDomain(shopTarget);
+          const now = Date.now();
+          const l1Hit = getPublicScanL1(canonicalDomain, now);
+          if (l1Hit) return respond(l1Hit, 200, { 'x-ultrathink-cache': 'HIT' });
+
+          const edgeCache = typeof caches !== 'undefined' && caches?.default ? caches.default : null;
+          const scanCacheKey = edgeCache
+            ? new Request('https://app.eurocompliancestudio.com/__edge_cache/public-scan-v1/' + encodeURIComponent(canonicalDomain))
+            : null;
+          if (edgeCache && scanCacheKey) {
+            try {
+              const l2Hit = await edgeCache.match(scanCacheKey);
+              if (l2Hit && l2Hit.status === 200 && !l2Hit.headers.has('content-range')) {
+                const stored = await l2Hit.json();
+                if (
+                  stored?.data?.store_domain === canonicalDomain &&
+                  Number.isFinite(stored?.cached_at) &&
+                  now - stored.cached_at < PUBLIC_SCAN_TTL_MS &&
+                  isCacheablePublicScan(stored.data)
+                ) {
+                  const remainingExpMs = Math.min(now + PUBLIC_SCAN_TTL_MS, stored.cached_at + PUBLIC_SCAN_TTL_MS);
+                  setPublicScanL1(canonicalDomain, stored.data, now, remainingExpMs);
+                  return respond(stored.data, 200, { 'x-ultrathink-cache': 'HIT' });
+                }
+              } else if (l2Hit) {
+                l2Hit.body?.cancel?.().catch?.(() => {});
+              }
+            } catch { /* A cache miss falls through to a live public scan. */ }
+          }
+
+          const res = await scanShopifyStore(canonicalDomain, { apiVersion }, ctx);
+          const status = res.catalog_status === 'unavailable' ? 503 : 200;
+          if (status === 200 && isCacheablePublicScan(res)) {
+            const storedAt = Date.now();
+            setPublicScanL1(canonicalDomain, res, storedAt);
+            if (edgeCache && scanCacheKey) {
+              const save = Promise.resolve().then(() => edgeCache.put(scanCacheKey, Response.json({ cached_at: storedAt, data: res }, {
+                headers: { 'cache-control': `public, max-age=${PUBLIC_SCAN_TTL_SEC}` },
+              }))).catch(() => {});
+              if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(save);
+              else await save;
+            }
+          }
+          return respond(res, status, { 'x-ultrathink-cache': 'MISS' });
         }
         const res = await scanShopifyStore(shopTarget, { accessToken: session?.accessToken, apiVersion, after }, ctx);
-        return respond(res, res.catalog_status === 'unavailable' ? 503 : 200);
+        return respond(res, res.catalog_status === 'unavailable' ? 503 : 200, { 'x-ultrathink-cache': 'MISS' });
       } catch (err) {
         if (err?.status === 401 && session?.tokenCacheKey) tokenExchangeCache.delete(session.tokenCacheKey);
         const revoked = session?.authMode === 'oauth_cookie' && err?.status === 401;

@@ -33,7 +33,7 @@ jobs:
         run: |
           set -euo pipefail
           SNAP="$(curl -fsS --max-time 25 'https://app.eurocompliancestudio.com/api/recall-snapshot')"
-          node -e "const d = JSON.parse(process.argv[1]); if (!Array.isArray(d.records) || d.records.length < 1) { console.error('Empty recall snapshot', d); process.exit(1); } console.log('OK recall-snapshot records:', d.records.length);" "$SNAP"
+          node -e "const d = JSON.parse(process.argv[1]); const byId = new Map((Array.isArray(d.sources) ? d.sources : []).map((s) => [s?.source, s])); const fr = byId.get('FR_RAPPELCONSO'); const us = byId.get('US_CPSC'); if (!Array.isArray(d.records) || d.records.length < 1 || d.degraded === true || fr?.available !== true || us?.available !== true) { console.error('Degraded or incomplete recall snapshot', { degraded: d.degraded, sources: d.sources, records: d.records?.length }); process.exit(1); } console.log('OK recall-snapshot records:', d.records.length, 'FR:', fr.notices, 'CPSC:', us.notices);" "$SNAP"
           SCAN="$(curl -fsS --max-time 30 'https://app.eurocompliancestudio.com/api/scan?shop=colourpop.com')"
           node -e "const d = JSON.parse(process.argv[1]); console.log({ store: d.store_domain, products: d.products_scanned, recalls: d.global_recalls_checked, score: d.ai_shopping_geo_score }); if (d.store_domain !== 'colourpop.com' || d.products_scanned < 1) process.exit(1);" "$SCAN"
       - name: Run live network Worker integration probes

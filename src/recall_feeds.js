@@ -13,7 +13,8 @@ const STALE_IF_ERROR_MS = STALE_IF_ERROR_SEC * 1000;
 const RETRY_MS = 30_000;
 const TIMEOUT_MS = 5000;
 const DAY_MS = 86_400_000;
-const CPSC_LOOKBACK_MS = 180 * DAY_MS;
+const CPSC_INITIAL_LOOKBACK_MS = 45 * DAY_MS;
+const CPSC_FALLBACK_LOOKBACK_MS = 180 * DAY_MS;
 const RETRYABLE_FEED_STATUSES = new Set([0, 429, 502, 503, 504]);
 const utcDay = (time) => new Date(time).toISOString().slice(0, 10);
 const memory = new Map();
@@ -86,7 +87,7 @@ function parseFrench(data) {
     };
   });
 }
-function parseAmerican(data, now, limit) {
+function parseAmerican(data, now, limit, lookbackMs = CPSC_FALLBACK_LOOKBACK_MS) {
   // The API can return HTTP 200 with a single error message masquerading as a recall.
   if (!Array.isArray(data) || data.some(record => invalidRow(record) ||
       (!record.RecallNumber && (record.RecallID === 0 || record.RecallID === '0')) || /^\s*error retrieving recalls?\b/i.test(record.Title) ||
@@ -102,7 +103,7 @@ function parseAmerican(data, now, limit) {
     const isoDate = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?$/.test(rawDate) ? rawDate + 'Z' : rawDate;
     const published = Date.parse(isoDate);
     if (!Number.isFinite(published)) throw new Error('Invalid CPSC date');
-    if (published >= today - CPSC_LOOKBACK_MS && published < today + DAY_MS) {
+    if (published >= today - lookbackMs && published < today + DAY_MS) {
       recent.push({ record, published, isoDate });
     }
   }
@@ -127,13 +128,15 @@ function parseAmerican(data, now, limit) {
 const feeds = [
   {
     source: 'FR_RAPPELCONSO', name: 'RappelConso', parse: parseFrench,
-    url: () => 'https://data.economie.gouv.fr/api/explore/v2.1/catalog/datasets/rappelconso-v2-gtin-espaces/records?limit=25&order_by=date_publication%20desc',
+    url: () => 'https://data.economie.gouv.fr/api/explore/v2.1/catalog/datasets/rappelconso-v2-gtin-espaces/records?limit=25&order_by=date_publication%20desc&select=gtin,identification_produits,numero_fiche,marque_produit,libelle,lien_vers_la_fiche_rappel,date_publication',
   },
   {
     source: 'US_CPSC', name: 'CPSC', parse: parseAmerican, limit: 15,
+    initialLookbackMs: CPSC_INITIAL_LOOKBACK_MS,
+    fallbackLookbackMs: CPSC_FALLBACK_LOOKBACK_MS,
     // Open-ended requests can return a provider error wrapped in HTTP 200.
-    url: (now) => 'https://www.saferproducts.gov/RestWebServices/Recall?format=json' +
-      '&RecallDateStart=' + utcDay(now - CPSC_LOOKBACK_MS) + '&RecallDateEnd=' + utcDay(now),
+    url: (now, lookbackMs = CPSC_INITIAL_LOOKBACK_MS) => 'https://www.saferproducts.gov/RestWebServices/Recall?format=json' +
+      '&RecallDateStart=' + utcDay(now - lookbackMs) + '&RecallDateEnd=' + utcDay(now),
   },
 ];
 
@@ -212,8 +215,8 @@ async function readFeed(feed, ctx) {
     rows: [],
     next_check_at: now + MEMORY_TTL_MS,
   };
-  try {
-    const response = await fetchFeedWithRetry(feed.url(now));
+  const fetchAndParse = async (lookbackMs) => {
+    const response = await fetchFeedWithRetry(feed.url(now, lookbackMs));
     const cfMitigated = String(response?.headers?.get?.('cf-mitigated') || '').trim().toLowerCase();
     if (!response || response.status !== 200 || response.headers?.has?.('content-range') || cfMitigated === 'challenge') {
       response?.body?.cancel?.().catch?.(() => {});
@@ -225,8 +228,27 @@ async function readFeed(feed, ctx) {
             : `Recall feed HTTP ${response?.status ?? 'empty'}`,
       );
     }
-    const rows = feed.parse(await readBoundedFeedJson(response), now, feed.limit);
-    snapshot.rows = rows.filter((record) => record.gtins.length || matcher.usableBrand(record.brand)).slice(0, feed.limit);
+    const rows = feed.parse(await readBoundedFeedJson(response), now, feed.limit, lookbackMs);
+    return rows.filter((record) => record.gtins.length || matcher.usableBrand(record.brand)).slice(0, feed.limit);
+  };
+  try {
+    let rows = await fetchAndParse(feed.initialLookbackMs);
+    if (feed.fallbackLookbackMs && feed.limit && rows.length < feed.limit) {
+      try {
+        const fallbackRows = await fetchAndParse(feed.fallbackLookbackMs);
+        if (fallbackRows.length >= rows.length) rows = fallbackRows;
+      } catch (fallbackErr) {
+        if (!rows.length) throw fallbackErr;
+        console.error(JSON.stringify({
+          ts: new Date().toISOString(),
+          level: 'warn',
+          event: 'recall_feed_fallback_error',
+          source: feed.source,
+          error: String(fallbackErr?.message || fallbackErr).slice(0, 140),
+        }));
+      }
+    }
+    snapshot.rows = rows;
     snapshot.available = true;
     snapshot.degraded = false;
   } catch (err) {

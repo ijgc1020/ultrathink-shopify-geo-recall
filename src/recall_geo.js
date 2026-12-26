@@ -11,11 +11,11 @@ const PUBLIC_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-
 const BLOCKED_DOMAIN_SUFFIXES = [
   '.local', '.internal', '.intranet', '.corp', '.localhost', '.lan', '.arpa', '.eurocompliancestudio.com',
   '.nip.io', '.sslip.io', '.xip.io', '.localtest.me', '.lvh.me', '.vcap.me',
-  '.traefik.me', '.localho.st', '.metadata.goog',
+  '.traefik.me', '.localho.st', '.metadata.goog', '.rbndr.us',
 ];
 const BLOCKED_EXACT_HOSTS = new Set([
   'eurocompliancestudio.com', 'metadata.google.internal', 'metadata.goog', 'metadata.azure.com',
-  'localtest.me', 'lvh.me', 'vcap.me', 'traefik.me', 'localho.st',
+  'localtest.me', 'lvh.me', 'vcap.me', 'traefik.me', 'localho.st', 'rbndr.us',
 ]);
 const DEFAULT_API_VERSION = '2026-10';
 const ADMIN_GRAPHQL_TIMEOUT_MS = 6000;
@@ -66,7 +66,29 @@ export const DEFAULT_APP_HANDLE = 'ultrathink-geo-recall-shield';
 export function sanitizeStoreDomain(raw) {
   const str = String(raw || '');
   if (/[\r\n]/.test(str)) throw new Error('Invalid public Shopify store domain');
-  const dom = str.trim().replace(/^https?:\/\//i, '').split(/[/?#:]/)[0].toLowerCase();
+  const trimmed = str.trim();
+  if (!trimmed) throw new Error('Invalid public Shopify store domain');
+  const hasScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed);
+  let parsed;
+  try {
+    parsed = new URL(hasScheme ? trimmed : 'https://' + trimmed);
+  } catch {
+    throw new Error('Invalid public Shopify store domain');
+  }
+  if (
+    (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') ||
+    parsed.port ||
+    parsed.username ||
+    parsed.password
+  ) {
+    throw new Error('Invalid public Shopify store domain');
+  }
+  const withoutScheme = hasScheme ? trimmed.slice(trimmed.indexOf('://') + 3) : trimmed;
+  const rawAuthority = withoutScheme.split(/[/?#]/)[0];
+  if (!rawAuthority || rawAuthority.endsWith(':') || /[\\@]/.test(rawAuthority)) {
+    throw new Error('Invalid public Shopify store domain');
+  }
+  const dom = parsed.hostname.toLowerCase();
   if (
     dom.length > 253 || !PUBLIC_HOST_RE.test(dom) || !/[a-z]/.test(dom.split('.').at(-1)) ||
     /^0x[0-9a-f]+$/.test(dom.split('.').at(-1)) ||
@@ -332,10 +354,66 @@ async function readBoundedText(resp, maxBytes) {
 const PUBLIC_PRODUCT_LIMIT = 25;
 const XML_ACCEPT = 'application/xml,text/xml';
 const DENIED = new Set([401, 403, 429, 451]);
+const LOCALE_SITEMAP_PATH_RE = /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?sitemap(?:_products_\d+)?\.xml$/i;
+const LOCALE_PRODUCT_SITEMAP_PATH_RE = /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?sitemap_products_\d+\.xml$/i;
+
+function toAsciiLowerSameLength(str) {
+  const lower = str.toLowerCase();
+  return lower.length === str.length ? lower : str.replace(/[A-Z]+/g, (m) => m.toLowerCase());
+}
+
+/** Linear-time O(n) XML tag extractor — avoids quadratic backtracking on unclosed repeated tags. */
+function* iterXmlTagBlocks(xml, openTagLower, closeTagLower) {
+  const lower = toAsciiLowerSameLength(xml);
+  const openLen = openTagLower.length;
+  const closeLen = closeTagLower.length;
+  let pos = 0;
+  while (pos < lower.length) {
+    const start = lower.indexOf(openTagLower, pos);
+    if (start === -1) break;
+    const contentStart = start + openLen;
+    const end = lower.indexOf(closeTagLower, contentStart);
+    if (end === -1) break;
+    yield xml.slice(contentStart, end);
+    pos = end + closeLen;
+  }
+}
+
+function extractFirstXmlTag(xml, openTagLower, closeTagLower) {
+  const lower = toAsciiLowerSameLength(xml);
+  const start = lower.indexOf(openTagLower);
+  if (start === -1) return null;
+  const contentStart = start + openTagLower.length;
+  const end = lower.indexOf(closeTagLower, contentStart);
+  if (end === -1) return null;
+  return xml.slice(contentStart, end);
+}
+
+function decodeTitleWithCdata(raw) {
+  let out = '';
+  let pos = 0;
+  while (pos < raw.length) {
+    const start = raw.indexOf('<![CDATA[', pos);
+    if (start === -1) {
+      out += decodeXmlEntities(raw.slice(pos));
+      break;
+    }
+    const end = raw.indexOf(']]>', start + 9);
+    if (end === -1) {
+      out += decodeXmlEntities(raw.slice(pos));
+      break;
+    }
+    if (start > pos) out += decodeXmlEntities(raw.slice(pos, start));
+    out += raw.slice(start + 9, end);
+    pos = end + 3;
+  }
+  return out.trim().slice(0, 512);
+}
 
 function storeLocation(block, domain) {
-  const loc = block.match(/<loc>\s*([^<]+?)\s*<\/loc>/i)?.[1];
-  if (!loc) return null;
+  const rawLoc = extractFirstXmlTag(block, '<loc>', '</loc>');
+  const loc = rawLoc ? rawLoc.trim() : '';
+  if (!loc || loc.includes('<')) return null;
   try {
     const url = new URL(loc.replace(/&amp;|&#0*38;|&#x0*26;/gi, '&'));
     if (url.protocol !== 'https:' || url.port || url.username || url.password) return null;
@@ -346,9 +424,9 @@ function storeLocation(block, domain) {
 
 /** Follow only a product sitemap advertised by the same storefront. Keep bounded queries and canonical host intact. */
 function productSitemapTarget(xml, domain) {
-  for (const [, block] of xml.matchAll(/<sitemap>([\s\S]*?)<\/sitemap>/gi)) {
+  for (const block of iterXmlTagBlocks(xml, '<sitemap>', '</sitemap>')) {
     const url = storeLocation(block, domain);
-    if (url && /^\/(?:[a-z]{2}(?:-[a-z]{2})?\/)?sitemap_products_\d+\.xml$/i.test(url.pathname) && url.search.length <= 512) {
+    if (url && LOCALE_PRODUCT_SITEMAP_PATH_RE.test(url.pathname) && url.search.length <= 512) {
       let host;
       try {
         host = sanitizeStoreDomain(url.hostname);
@@ -371,8 +449,10 @@ function decodeXmlEntities(value) {
         !Number.isSafeInteger(code) ||
         code < 0x09 ||
         (code < 0x20 && code !== 0x09 && code !== 0x0a && code !== 0x0d) ||
-        code === 0x7f ||
+        (code >= 0x7f && code <= 0x9f) ||
         (code >= 0xd800 && code <= 0xdfff) ||
+        code === 0xfffe ||
+        code === 0xffff ||
         code > 0x10ffff
       ) {
         return match;
@@ -393,7 +473,7 @@ function decodeXmlEntities(value) {
 function parseProductsFromSitemap(xml, domain) {
   const seen = new Set();
   const out = [];
-  for (const [, block] of xml.matchAll(/<url>([\s\S]*?)<\/url>/gi)) {
+  for (const block of iterXmlTagBlocks(xml, '<url>', '</url>')) {
     const url = storeLocation(block, domain);
     const path = url?.pathname.match(/\/products\/([^/]+)\/?$/i);
     if (!path) continue;
@@ -401,8 +481,8 @@ function parseProductsFromSitemap(xml, domain) {
     try { handle = decodeURIComponent(path[1]); } catch { continue; }
     if (!publishable({ handle }) || seen.has(handle)) continue;
     seen.add(handle);
-    const rawTitle = block.match(/<image:title>([\s\S]*?)<\/image:title>/i)?.[1]?.replace(/<!\[CDATA\[|\]\]>/g, '');
-    const title = rawTitle ? decodeXmlEntities(rawTitle).trim().slice(0, 512) : '';
+    const rawTitleMatch = extractFirstXmlTag(block, '<image:title>', '</image:title>');
+    const title = rawTitleMatch ? decodeTitleWithCdata(rawTitleMatch) : '';
     out.push({ id: handle, handle, title: title || handle.replace(/-/g, ' '), vendor: '', variants: [] });
     if (out.length >= MAX_SITEMAP_PRODUCTS) break;
   }
@@ -436,16 +516,43 @@ async function sitemapCatalog(domain, prodStatus) {
   return products.length ? { products, catalogSource: 'sitemap_products_xml', prodStatus, host: finalHost } : null;
 }
 
-function isAllowedRedirectHost(fromHost, toHost) {
+function isAllowedRedirectHost(pinnedCustomApex, fromHost, toHost) {
   const fromApex = fromHost.replace(/^www\./, '');
   const toApex = toHost.replace(/^www\./, '');
-  return fromApex === toApex || isValidShopDomain(fromHost) || isValidShopDomain(toHost);
+  if (fromApex === toApex) return true;
+  if (isValidShopDomain(toHost)) return true;
+  if (isValidShopDomain(fromHost)) {
+    return pinnedCustomApex === null || toApex === pinnedCustomApex;
+  }
+  return false;
 }
 
-/** Storefront redirects may move between apex/www or a custom domain and .myshopify.com. Revalidate every hop. */
+function isAllowedRedirectPath(initialUrl, nextUrl) {
+  const initPath = initialUrl.pathname.toLowerCase();
+  const nextPath = nextUrl.pathname.toLowerCase();
+  if (initPath === '/products.json') {
+    return nextPath === '/products.json' && (nextUrl.search === '' || nextUrl.search === initialUrl.search);
+  }
+  if (initPath === '/llms.txt' || initPath === '/.well-known/ucp') {
+    return nextPath === initPath && nextUrl.search === '';
+  }
+  if (initPath === '/sitemap.xml') {
+    return LOCALE_SITEMAP_PATH_RE.test(nextPath) && (nextUrl.search === '' || nextUrl.search === initialUrl.search);
+  }
+  if (LOCALE_PRODUCT_SITEMAP_PATH_RE.test(initPath)) {
+    return LOCALE_PRODUCT_SITEMAP_PATH_RE.test(nextPath) &&
+      (nextUrl.search === '' || nextUrl.search === initialUrl.search) &&
+      nextUrl.search.length <= 512;
+  }
+  return nextPath === initPath && nextUrl.search === initialUrl.search;
+}
+
+/** Storefront redirects may move between apex/www or a custom domain and .myshopify.com without pivoting host or discovery path. */
 async function getPublicFile(domain, path, accept) {
   const signal = AbortSignal.timeout(UPSTREAM_FETCH_TIMEOUT_MS);
-  let url = new URL('https://' + domain + path);
+  const initialUrl = new URL('https://' + domain + path);
+  let url = initialUrl;
+  let pinnedCustomApex = isValidShopDomain(url.hostname) ? null : url.hostname.replace(/^www\./, '');
   for (let count = 0; count <= 3; count++) {
     const response = await fetch(url.href, {
       redirect: 'manual',
@@ -474,9 +581,13 @@ async function getPublicFile(domain, path, accept) {
       nextUrl.password ||
       nextUrl.port ||
       nextHost !== nextUrl.hostname ||
-      !isAllowedRedirectHost(url.hostname, nextHost)
+      !isAllowedRedirectHost(pinnedCustomApex, url.hostname, nextHost) ||
+      !isAllowedRedirectPath(initialUrl, nextUrl)
     ) {
       return null;
+    }
+    if (pinnedCustomApex === null && !isValidShopDomain(nextHost)) {
+      pinnedCustomApex = nextHost.replace(/^www\./, '');
     }
     url = nextUrl;
   }
@@ -538,6 +649,10 @@ async function checkFile(domain, path, accept, maxBytes, valid, { json = false }
   if (!isStrictOk200(response)) {
     cancelBody(response);
     return [404, 410].includes(response?.status) ? 'missing' : 'unavailable';
+  }
+  if (json && /\b(?:text\/html|application\/xhtml\+xml)\b/i.test(response.headers?.get('content-type') || '')) {
+    cancelBody(response);
+    return 'unrecognized';
   }
   try {
     const value = json ? await readBoundedJson(response, maxBytes) : await readBoundedText(response, maxBytes);

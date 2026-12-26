@@ -1,6 +1,7 @@
 /** Offline fixtures for catalog quality, coverage, exports and page entitlements. */
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import pkg from './package.json' with { type: 'json' };
 import worker from './src/index.js';
 import {
   buildScanReport, fetchActiveAppSubscriptions, generateStoreLlmsTxt, matchCatalogRecalls, scanShopifyStore, sanitizeStoreDomain,
@@ -411,7 +412,7 @@ test('a CPSC error inside HTTP 200 counts as unavailable, unlike a real empty se
     [mockResponse([]),true],
   ];
   let current;
-  t.mock.method(globalThis,'fetch',async url=>url.includes('saferproducts.gov') ? current : mockResponse({results:[recent]}));
+  t.mock.method(globalThis,'fetch',async url=>url.includes('saferproducts.gov') ? current.clone() : mockResponse({results:[recent]}));
   for (const [i,[response,available]] of cases.entries()) {
     current=response;
     const { recallSnapshot } = await import('./src/recall_feeds.js?provider-status-'+i);
@@ -764,7 +765,7 @@ test('top-level crash guard logs sanitized 1-line JSON and returns safe 500 JSON
     assert(!entry.includes('\n'), 'Log entry must be single-line JSON');
     const parsed = JSON.parse(entry);
     assert.equal(parsed.event, 'unhandled_worker_error');
-    assert.equal(parsed.version, '1.8.11');
+    assert.equal(parsed.version, pkg.version);
     assert(!entry.includes('shpat_supersecret'));
     assert(!entry.includes('topsecretcookie'));
     assert(!entry.includes('secret_query'));
@@ -962,16 +963,21 @@ test('v1.8.10 P1-6: recall_feeds rejects 302 redirects, cf-mitigated challenge, 
         async put() {},
       },
     };
-    let upstreamCalls = 0;
+    let frUpstreamCalls = 0;
+    let usUpstreamCalls = 0;
     try {
       t.mock.method(globalThis, 'fetch', async (url) => {
-        upstreamCalls++;
-        if (String(url).includes('economie.gouv.fr')) return mockResponse({ results: [recent] });
+        if (String(url).includes('economie.gouv.fr')) {
+          frUpstreamCalls++;
+          return mockResponse({ results: [recent] });
+        }
+        usUpstreamCalls++;
         return mockResponse([{ RecallNumber: '26-999', RecallDate: '2026-12-20T00:00:00', Title: 'Fresh US', ProductUPCs: [{ UPC: '012345678905' }], Products: [], Manufacturers: [] }]);
       });
       const mod = await import('./src/recall_feeds.js?p16-l2-206');
       const snap = await mod.recallSnapshot();
-      assert.equal(upstreamCalls, 2, 'Poisoned 206 and content-range L2 hits must fall through to upstream');
+      assert.equal(frUpstreamCalls, 1, 'Poisoned 206 FR L2 hit must fall through to upstream');
+      assert.equal(usUpstreamCalls, 2, 'Poisoned content-range US L2 hit must fall through to upstream (45d + 180d fallback for <15 rows)');
       assert.equal(fr206Canceled, true);
       assert.equal(usCrCanceled, true);
       assert.equal(snap.degraded, false);

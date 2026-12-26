@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import test from 'node:test';
+import pkg from './package.json' with { type: 'json' };
 import worker, { parseByteRange } from './src/index.js';
 import { createRecallMatcher } from './src/recall_matcher.js';
 import { buildScanReport, fetchActiveAppSubscriptions, sanitizeStoreDomain, scanShopifyStore } from './src/recall_geo.js';
@@ -830,7 +833,7 @@ test('v4.0 P0 regression: getPublicFile sends explicit Ultrathink User-Agent hea
 });
 
 test('v1.8.11 P0: getPublicFile preserves apex/www & myshopify redirect host in links/fallback and blocks arbitrary/private cross-domain hops', async (t) => {
-  const EXPECTED_UA = 'Ultrathink Labs/1.8.11 (+https://app.eurocompliancestudio.com)';
+  const EXPECTED_UA = `Ultrathink Labs/${pkg.version} (+https://app.eurocompliancestudio.com)`;
   const seen = [];
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     const u = new URL(String(url));
@@ -1125,5 +1128,680 @@ test('v1.8.11 P1: strict Content-Length pre-check on products.json & /.well-know
       'Must not hit apex host for child sitemap when sitemap index advertised www host',
     );
     assert(r.generated_llms_txt.includes('https://www.entity-shop.example/products/tea-cup'));
+  }
+});
+
+test('v1.8.11 Omega v4 WSL closure: block 2-hop cross-storefront redirect pivot, >64KB HTML soft-404 UCP -> unrecognized, CDATA literal & XML nonchars', async (t) => {
+  // 1) [P1] 2-hop redirect pivot: evil-custom.example -> pivot-shop.myshopify.com -> victim-third-party.example MUST be blocked
+  {
+    const seenHosts = [];
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      const u = new URL(String(url));
+      if (u.hostname.includes('economie.gouv.fr') || u.hostname.includes('saferproducts.gov')) return Response.json([]);
+      seenHosts.push(u.hostname);
+      if (u.hostname === 'evil-custom.example') {
+        return new Response('', { status: 302, headers: { location: 'https://pivot-shop.myshopify.com/products.json' } });
+      }
+      if (u.hostname === 'pivot-shop.myshopify.com') {
+        return new Response('', { status: 302, headers: { location: 'https://victim-third-party.example/products.json' } });
+      }
+      return Response.json({ products: [{ id: 1, handle: 'victim', title: 'Victim Widget', variants: [] }] });
+    });
+    const r = await scanShopifyStore('evil-custom.example');
+    assert.equal(r.catalog_source, 'none', '2-hop cross-storefront pivot must fail closed');
+    assert.equal(r.products_scanned, 0);
+    assert.equal(seenHosts.includes('victim-third-party.example'), false, 'Must never fetch victim third-party host');
+  }
+
+  // 2) [P2] >64 KiB HTTP 200 text/html soft-404 on /.well-known/ucp -> unrecognized (NOT partial/unavailable)
+  {
+    const bigHtml = '<!doctype html><html><body>' + 'x'.repeat(70_000) + '</body></html>';
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      const u = new URL(String(url));
+      if (u.hostname.includes('economie.gouv.fr') || u.hostname.includes('saferproducts.gov')) return Response.json([]);
+      if (u.pathname === '/products.json') return Response.json({ products: [{ id: 1, handle: 'mug', title: 'Mug', variants: [] }] });
+      if (u.pathname === '/llms.txt') return new Response('# Store\n- Mug\n', { status: 200, headers: { 'content-type': 'text/plain' } });
+      if (u.pathname === '/.well-known/ucp') return new Response(bigHtml, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
+      return new Response('', { status: 404 });
+    });
+    const r = await scanShopifyStore('soft404-ucp.example');
+    assert.equal(r.ucp_status, 'unrecognized');
+    assert.equal(r.readiness.partial, false);
+    assert.equal(r.readiness.verified_max, 100);
+  }
+
+  // 3) [P2] Sitemap CDATA preserves literal entities, rejects 0xFFFE/0xFFFF/C1 controls, and storeLocation decodes leading-zero amp
+  {
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      const u = new URL(String(url));
+      if (u.hostname.includes('economie.gouv.fr') || u.hostname.includes('saferproducts.gov')) return Response.json([]);
+      if (u.pathname === '/products.json') return new Response('', { status: 404 });
+      if (u.pathname === '/sitemap.xml') {
+        return new Response('<sitemapindex><sitemap><loc>https://cdata-shop.example/sitemap_products_1.xml?a=1&#038;b=2</loc></sitemap></sitemapindex>');
+      }
+      if (u.pathname === '/sitemap_products_1.xml') {
+        return new Response('<urlset><url><loc>https://cdata-shop.example/products/mug</loc><image:title><![CDATA[A &amp; B &#39;literal&#39;]]>&#xfffe;&#x80;</image:title></url></urlset>');
+      }
+      return new Response('', { status: 404 });
+    });
+    const r = await scanShopifyStore('cdata-shop.example');
+    assert.equal(r.catalog_source, 'sitemap_products_xml');
+    assert.equal(r.products_scanned, 1);
+    assert.equal(r.product_checks[0].title, "A &amp; B &#39;literal&#39;&#xfffe;&#x80;");
+    assert.equal(r.product_checks[0].title.includes('\ufffe'), false);
+  }
+});
+
+test('v1.8.12 P0: ReDoS elimination — 125 KB unclosed <sitemap>, <url>, <image:title>, and CDATA payloads parse in <10ms + Unicode İ index preservation', async (t) => {
+  const N = 125_000;
+  const sitemapTorture = '<sitemap>'.repeat(Math.floor(N / 9));
+  const urlTorture = '<url>'.repeat(Math.floor(N / 5));
+  const imgTitleTorture = '<urlset><url><loc>https://redos-img.example/products/mug</loc>'
+    + '<image:title>'.repeat(Math.floor((N - 120) / 13)) + '</url></urlset>';
+  const cdataTorture = '<urlset><url><loc>https://redos-cdata.example/products/cup</loc><image:title>'
+    + '<![CDATA['.repeat(Math.floor((N - 160) / 9)) + '</image:title></url></urlset>';
+
+  // 1) 125 KB <sitemap> torture on /sitemap.xml
+  {
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      const u = new URL(String(url));
+      if (u.pathname === '/sitemap.xml') return new Response(sitemapTorture, { status: 200 });
+      return new Response('', { status: 404 });
+    });
+    const t0 = performance.now();
+    const r = await scanShopifyStore('redos-sitemap.example');
+    const dt = performance.now() - t0;
+    assert.equal(r.catalog_source, 'none');
+    assert.ok(dt < 10, `125 KB <sitemap> torture took ${dt.toFixed(2)}ms (expected <10ms)`);
+  }
+
+  // 2) 125 KB <url> torture on /sitemap.xml
+  {
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      const u = new URL(String(url));
+      if (u.pathname === '/sitemap.xml') return new Response(urlTorture, { status: 200 });
+      return new Response('', { status: 404 });
+    });
+    const t0 = performance.now();
+    const r = await scanShopifyStore('redos-url.example');
+    const dt = performance.now() - t0;
+    assert.equal(r.catalog_source, 'none');
+    assert.ok(dt < 10, `125 KB <url> torture took ${dt.toFixed(2)}ms (expected <10ms)`);
+  }
+
+  // 3) 125 KB <image:title> torture on /sitemap.xml (still extracts valid product handle & completes <10ms)
+  {
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      const u = new URL(String(url));
+      if (u.hostname.includes('economie.gouv.fr') || u.hostname.includes('saferproducts.gov')) return Response.json([]);
+      if (u.pathname === '/sitemap.xml') return new Response(imgTitleTorture, { status: 200 });
+      return new Response('', { status: 404 });
+    });
+    const t0 = performance.now();
+    const r = await scanShopifyStore('redos-img.example');
+    const dt = performance.now() - t0;
+    assert.equal(r.catalog_source, 'sitemap_products_xml');
+    assert.equal(r.products_scanned, 1);
+    assert.equal(r.product_checks[0].title, 'mug');
+    assert.ok(dt < 10, `125 KB <image:title> torture took ${dt.toFixed(2)}ms (expected <10ms)`);
+  }
+
+  // 4) 125 KB unclosed <![CDATA[ torture inside <image:title> (<10ms)
+  {
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      const u = new URL(String(url));
+      if (u.hostname.includes('economie.gouv.fr') || u.hostname.includes('saferproducts.gov')) return Response.json([]);
+      if (u.pathname === '/sitemap.xml') return new Response(cdataTorture, { status: 200 });
+      return new Response('', { status: 404 });
+    });
+    const t0 = performance.now();
+    const r = await scanShopifyStore('redos-cdata.example');
+    const dt = performance.now() - t0;
+    assert.equal(r.catalog_source, 'sitemap_products_xml');
+    assert.equal(r.products_scanned, 1);
+    assert.ok(dt < 10, `125 KB unclosed CDATA torture took ${dt.toFixed(2)}ms (expected <10ms)`);
+  }
+
+  // 5) Turkish capital dotted İ (\u0130, expands on .toLowerCase()) before uppercase <URL>/<IMAGE:TITLE> preserves exact slices
+  {
+    const unicodeXml = '<!-- \u0130\u0130\u0130 --><URLSET><URL><LOC>https://istanbul.example/products/tea-pot</LOC><IMAGE:TITLE>Copper Tea Pot</IMAGE:TITLE></URL></URLSET>';
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      const u = new URL(String(url));
+      if (u.hostname.includes('economie.gouv.fr') || u.hostname.includes('saferproducts.gov')) return Response.json([]);
+      if (u.pathname === '/sitemap.xml') return new Response(unicodeXml, { status: 200 });
+      return new Response('', { status: 404 });
+    });
+    const r = await scanShopifyStore('istanbul.example');
+    assert.equal(r.catalog_source, 'sitemap_products_xml');
+    assert.equal(r.products_scanned, 1);
+    assert.equal(r.product_checks[0].title, 'Copper Tea Pot');
+  }
+});
+
+test('v1.8.12 P0: lazy UI import — JSON/API/discovery routes never load app_view.js until an HTML route is requested', () => {
+  const probeScript = `
+    import { register } from 'node:module';
+    import { MessageChannel } from 'node:worker_threads';
+    const { port1, port2 } = new MessageChannel();
+    const loadedUi = [];
+    port1.on('message', (u) => loadedUi.push(u));
+    port1.unref();
+    register('data:text/javascript,' + encodeURIComponent(\`
+      let port;
+      export function initialize(p) { port = p; }
+      export async function load(url, context, nextLoad) {
+        if (/\\\\/src\\\\/(?:app_view|app_client|app_style|merchant_csv)\\\\.js(?:\\\\?|$)/.test(url)) {
+          port.postMessage(url.split('/').pop());
+        }
+        return nextLoad(url, context);
+      }
+    \`), { data: port2, transferList: [port2] });
+
+    globalThis.fetch = async (url) => {
+      const s = String(url);
+      if (s.includes('economie.gouv.fr')) return Response.json({ results: [{ numero_fiche: 'F1', gtin: '3760123456789', libelle: 'Mug' }] });
+      if (s.includes('saferproducts.gov')) return Response.json([]);
+      if (s.includes('/products.json')) return Response.json({ products: [{ id: 1, handle: 'mug', title: 'Mug', variants: [] }] });
+      return new Response('', { status: 404 });
+    };
+
+    const { default: w } = await import('./src/index.js');
+    for (const p of ['/health', '/llms.txt', '/.well-known/ucp', '/api/recall-snapshot', '/api/scan?shop=lazy-probe.example']) {
+      const r = await w.fetch(new Request('https://app.eurocompliancestudio.com' + p), {}, { waitUntil() {} });
+      if (r.status !== 200) throw new Error('Unexpected status ' + r.status + ' on ' + p);
+    }
+    await new Promise((r) => setTimeout(r, 25));
+    const beforeHtml = [...loadedUi];
+
+    const htmlRes = await w.fetch(new Request('https://app.eurocompliancestudio.com/'), {}, {});
+    const html = await htmlRes.text();
+    await new Promise((r) => setTimeout(r, 25));
+    const afterHtml = [...loadedUi];
+    console.log(JSON.stringify({
+      beforeHtml,
+      afterHtml,
+      hasHtml: html.includes('GEO &amp; Recall Shield') && html.includes('class="art"') && html.includes('csvMatcher'),
+    }));
+  `;
+  const out = execFileSync(process.execPath, ['--input-type=module', '-e', probeScript], {
+    cwd: process.cwd(),
+    encoding: 'utf8',
+  }).trim();
+  const parsed = JSON.parse(out);
+  assert.deepEqual(parsed.beforeHtml, [], `Expected 0 UI module loads on API/discovery routes, got: ${JSON.stringify(parsed.beforeHtml)}`);
+  assert.ok(parsed.afterHtml.includes('app_view.js'), `Expected app_view.js to load on HTML route, got: ${JSON.stringify(parsed.afterHtml)}`);
+  assert.equal(parsed.hasHtml, true, 'HTML route must still render complete UI with art and csvMatcher');
+});
+
+test('v1.8.12 P1: RappelConso &select projection and CPSC 45d initial -> 180d fallback only when <15 usable records', async (t) => {
+  const now = Date.parse('2026-12-26T12:00:00Z');
+  t.mock.method(Date, 'now', () => now);
+  const makeCpscRow = (id, ageDays, upc = '012345678905', mfg = 'Valid Brand') => ({
+    RecallID: id,
+    RecallNumber: `26-${id}`,
+    RecallDate: new Date(now - ageDays * 86_400_000).toISOString(),
+    Title: `Item ${id}`,
+    URL: `https://www.cpsc.gov/Recalls/${id}`,
+    ProductUPCs: upc ? [{ UPC: upc }] : [],
+    Products: [{ Name: `Item ${id}` }],
+    Manufacturers: mfg ? [{ Name: mfg }] : [],
+  });
+
+  // 1) >=15 usable records in 45d -> ONLY 1 CPSC fetch (45d) + RappelConso uses &select=...
+  {
+    const seenUrls = [];
+    const frRows = [{
+      numero_fiche: 'FR-1', gtin: '3760123456789', identification_produits: ['3760123456789$LOT1'],
+      marque_produit: 'Atelier', libelle: 'Mug', lien_vers_la_fiche_rappel: 'https://rappel.conso.gouv.fr/1', date_publication: '2026-12-25',
+    }];
+    const us45 = Array.from({ length: 16 }, (_, i) => makeCpscRow(100 + i, i + 1));
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      const s = String(url);
+      seenUrls.push(s);
+      if (s.includes('economie.gouv.fr')) return Response.json({ results: frRows });
+      if (s.includes('saferproducts.gov')) return Response.json(us45);
+      return new Response('', { status: 404 });
+    });
+    const mod = await import('./src/recall_feeds.js?v1812-45d-hit');
+    const snap = await mod.recallSnapshot();
+    const frUrl = seenUrls.find((u) => u.includes('economie.gouv.fr'));
+    const cpscUrls = seenUrls.filter((u) => u.includes('saferproducts.gov'));
+    assert.ok(
+      frUrl.includes('&select=gtin,identification_produits,numero_fiche,marque_produit,libelle,lien_vers_la_fiche_rappel,date_publication'),
+      `RappelConso URL must include &select projection, got: ${frUrl}`,
+    );
+    assert.equal(cpscUrls.length, 1, `Expected 1 CPSC fetch when 45d returns >=15 usable records, got ${cpscUrls.length}`);
+    assert.ok(cpscUrls[0].includes('RecallDateStart=2026-11-11&RecallDateEnd=2026-12-26'), `Expected 45d start 2026-11-11, got: ${cpscUrls[0]}`);
+    assert.equal(snap.sources[1].available, true);
+    assert.equal(snap.sources[1].notices, 15);
+  }
+
+  // 2) <15 usable records in 45d (14 usable + 3 unusable "Unknown" rows) -> automatically falls back to 180d
+  {
+    const cpscUrls = [];
+    const us45Sparse = [
+      ...Array.from({ length: 14 }, (_, i) => makeCpscRow(200 + i, i + 1)),
+      makeCpscRow(901, 2, '', 'Unknown'),
+      makeCpscRow(902, 3, '', 'Generic'),
+      makeCpscRow(903, 4, '', 'None'),
+    ];
+    const us180Full = [
+      ...us45Sparse,
+      makeCpscRow(300, 60),
+      makeCpscRow(301, 120),
+    ];
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      const s = String(url);
+      if (s.includes('economie.gouv.fr')) return Response.json({ results: [] });
+      if (s.includes('saferproducts.gov')) {
+        cpscUrls.push(s);
+        return Response.json(s.includes('RecallDateStart=2026-11-11') ? us45Sparse : us180Full);
+      }
+      return new Response('', { status: 404 });
+    });
+    const mod = await import('./src/recall_feeds.js?v1812-180d-fallback');
+    const snap = await mod.recallSnapshot();
+    assert.equal(cpscUrls.length, 2, 'Expected 2 CPSC fetches (45d then 180d fallback)');
+    assert.ok(cpscUrls[0].includes('RecallDateStart=2026-11-11&RecallDateEnd=2026-12-26'));
+    assert.ok(cpscUrls[1].includes('RecallDateStart=2026-06-29&RecallDateEnd=2026-12-26'));
+    assert.equal(snap.sources[1].available, true);
+    assert.equal(snap.sources[1].notices, 15);
+    assert.ok(snap.records.some((r) => r.reference === '26-300'), 'Must include 60-day-old record from 180d fallback');
+  }
+
+  // 3) 45d returns 5 valid records and 180d fallback fails 503 -> preserves the 5 valid 45d records
+  {
+    const origSetTimeout = globalThis.setTimeout;
+    t.mock.method(globalThis, 'setTimeout', (fn) => origSetTimeout(fn, 0));
+    t.mock.method(console, 'error', () => {});
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      const s = String(url);
+      if (s.includes('economie.gouv.fr')) return Response.json({ results: [] });
+      if (s.includes('RecallDateStart=2026-11-11')) {
+        return Response.json(Array.from({ length: 5 }, (_, i) => makeCpscRow(400 + i, i + 1)));
+      }
+      return new Response('', { status: 503 });
+    });
+    const mod = await import('./src/recall_feeds.js?v1812-45d-keep-on-fb-err');
+    const snap = await mod.recallSnapshot();
+    assert.equal(snap.sources[1].available, true);
+    assert.equal(snap.sources[1].notices, 5);
+  }
+});
+
+test('v1.8.12 P1: ASCII fast-path normalizeBrand matches Unicode NFKD slow-path identically across all ASCII, Unicode, and fuzz inputs', () => {
+  const matcher = createRecallMatcher();
+  const slowNormalize = (v) => String(v ?? '').normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const cases = [
+    '', null, undefined, '   ', 'ABC-123', 'North_Trail!!', 'Hello, World! (2026)',
+    'Café bleu — Pro™', 'naïve® façade', 'ﬁle ² ½', 'İSTANBUL', 'Москва 2026', '東京-Shop',
+    'tab\there\nnewline\r\x00null\x7fdel',
+  ];
+  for (let cp = 0; cp < 128; cp++) {
+    const ch = String.fromCharCode(cp);
+    cases.push(ch, `A${ch}B`, `${ch}${ch}`);
+  }
+  const rng = mulberry32(0x181201);
+  const asciiPool = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 -_./!@#$%^&*()[]{}|;:\'",.<>?`~';
+  const uniPool = asciiPool + 'éèêëàâäçñüöÉÜÑ®™—–\t\n';
+  for (let i = 0; i < 500; i++) {
+    const pool = i < 300 ? asciiPool : uniPool;
+    const len = Math.floor(rng() * 32);
+    let s = '';
+    for (let j = 0; j < len; j++) s += pool[Math.floor(rng() * pool.length)];
+    cases.push(s);
+  }
+  for (const input of cases) {
+    assert.equal(matcher.normalizeBrand(input), slowNormalize(input), `Parity mismatch on ${JSON.stringify(input)}`);
+  }
+});
+
+test('v1.8.12 P1: public /api/scan L1+L2 cache (180s) with X-Ultrathink-Cache HIT|MISS and strict auth/cursor/degraded/CORS isolation', async (t) => {
+  const origCaches = globalThis.caches;
+  const cacheStore = new Map();
+  globalThis.caches = {
+    default: {
+      async match(req) { const r = cacheStore.get(req.url); return r ? r.clone() : undefined; },
+      async put(req, resp) { cacheStore.set(req.url, resp.clone()); },
+    },
+  };
+  let now = Date.now() + 3_600_000;
+  t.mock.method(Date, 'now', () => now);
+  const secret = 'scan-cache-secret-2026';
+  const env = { SHOPIFY_API_SECRET: secret };
+  const todayIso = new Date(now).toISOString();
+
+  try {
+    let storefrontHits = 0;
+    let adminHits = 0;
+    const healthyRecallMock = (s) => {
+      if (s.includes('economie.gouv.fr')) {
+        return Response.json({ results: [{ numero_fiche: 'F1', gtin: '3760123456789', libelle: 'Mug' }] });
+      }
+      if (s.includes('saferproducts.gov')) {
+        return Response.json(Array.from({ length: 15 }, (_, i) => ({
+          RecallID: 700 + i, RecallNumber: `26-${700 + i}`, RecallDate: todayIso,
+          Title: `US ${i}`, ProductUPCs: [{ UPC: '012345678905' }], Products: [], Manufacturers: [],
+        })));
+      }
+      return null;
+    };
+
+    t.mock.method(globalThis, 'fetch', async (url, init) => {
+      const s = String(url);
+      const rMock = healthyRecallMock(s);
+      if (rMock) return rMock;
+      if (s.includes('/admin/api/') && s.endsWith('/graphql.json')) {
+        adminHits++;
+        const payload = JSON.parse(init.body);
+        if (payload.query.includes('ActiveAppSubscriptions')) {
+          return Response.json({ data: { currentAppInstallation: { activeSubscriptions: [{ name: 'Pro', status: 'ACTIVE' }] } } });
+        }
+        return Response.json({
+          data: {
+            shop: { currencyCode: 'USD' },
+            products: {
+              pageInfo: { hasNextPage: false, endCursor: null },
+              edges: [{
+                node: {
+                  id: 'gid://shopify/Product/99', handle: 'admin-secret-item', title: 'Admin Secret Item',
+                  vendor: 'AdminVendor', status: 'ACTIVE', onlineStoreUrl: 'https://cache-iso.myshopify.com/products/admin-secret-item',
+                  variants: { pageInfo: { hasNextPage: false }, edges: [{ node: { price: '99.00', sku: 'ADM-1', barcode: '0123456789012', availableForSale: true } }] },
+                },
+              }],
+            },
+          },
+        });
+      }
+      if (s.includes('/products.json')) {
+        storefrontHits++;
+        return Response.json({ products: [{ id: 1, handle: 'public-mug', title: 'Public Mug', vendor: 'Pub', variants: [] }] });
+      }
+      if (s.endsWith('/llms.txt')) return new Response('# Store\n- Public Mug\n', { status: 200 });
+      if (s.endsWith('/.well-known/ucp')) return Response.json({ ucp: { version: '2026-08-25' } });
+      return new Response('', { status: 404 });
+    });
+
+    // 1) First public scan -> MISS, populates L1 + L2
+    const waitPromises = [];
+    const ctx = { waitUntil: (p) => waitPromises.push(p) };
+    const r1 = await worker.fetch(new Request('https://app.eurocompliancestudio.com/api/scan?shop=cache-iso.myshopify.com', {
+      headers: { origin: 'https://app.eurocompliancestudio.com' },
+    }), env, ctx);
+    assert.equal(r1.status, 200);
+    assert.equal(r1.headers.get('x-ultrathink-cache'), 'MISS');
+    assert.equal(r1.headers.get('access-control-allow-origin'), 'https://app.eurocompliancestudio.com');
+    const b1 = await r1.json();
+    assert.equal(b1.products_scanned, 1);
+    assert.equal(b1.product_checks[0].title, 'Public Mug');
+    await Promise.all(waitPromises);
+    assert.equal(storefrontHits, 1);
+    assert.ok(cacheStore.has('https://app.eurocompliancestudio.com/__edge_cache/public-scan-v1/cache-iso.myshopify.com'));
+
+    // 2) Second public scan (different case/scheme + untrusted Origin) -> L1 HIT, 0 new storefront fetches, no CORS bleed
+    const r2 = await worker.fetch(new Request('https://app.eurocompliancestudio.com/api/scan?shop=HTTPS://CACHE-ISO.MYSHOPIFY.COM/', {
+      headers: { origin: 'https://untrusted.example' },
+    }), env, ctx);
+    assert.equal(r2.status, 200);
+    assert.equal(r2.headers.get('x-ultrathink-cache'), 'HIT');
+    assert.equal(r2.headers.get('access-control-allow-origin'), null, 'Cached response must not leak prior Origin ACAO');
+    assert.equal(storefrontHits, 1);
+
+    // 3) Authenticated merchant scan for SAME shop bypasses public cache, executes Admin GraphQL, and NEVER overwrites public cache
+    const sealed = await sealTokenCookie({
+      shop: 'cache-iso.myshopify.com', accessToken: 'shpat_secret',
+      iat: Math.floor(now / 1000), exp: Math.floor(now / 1000) + 600,
+    }, secret);
+    const authRes = await worker.fetch(new Request('https://app.eurocompliancestudio.com/api/scan?shop=cache-iso.myshopify.com', {
+      headers: { cookie: `ut_shopify_sess=${encodeURIComponent(sealed)}` },
+    }), env, ctx);
+    assert.equal(authRes.status, 200);
+    assert.equal(authRes.headers.get('x-ultrathink-cache'), 'MISS');
+    const authBody = await authRes.json();
+    assert.equal(authBody.authenticated_admin, true);
+    assert.equal(authBody.product_checks[0].title, 'Admin Secret Item');
+    assert.equal(adminHits, 1);
+
+    // Verify public cache still holds Public Mug (zero Admin data leakage)
+    const rPubCheck = await worker.fetch(new Request('https://app.eurocompliancestudio.com/api/scan?shop=cache-iso.myshopify.com'), env, ctx);
+    assert.equal(rPubCheck.headers.get('x-ultrathink-cache'), 'HIT');
+    const pubCheckBody = await rPubCheck.json();
+    assert.equal(pubCheckBody.authenticated_admin, false);
+    assert.equal(pubCheckBody.product_checks[0].title, 'Public Mug');
+
+    // 3b) Unauthenticated `after` cursor never hits warm public cache (401), and Pro `after` cursor scan always MISSes cache
+    const unauthCursor = await worker.fetch(new Request('https://app.eurocompliancestudio.com/api/scan?shop=cache-iso.myshopify.com&after=eyJwIjoyfQ'), env, ctx);
+    assert.equal(unauthCursor.status, 401);
+    const proCursor = await worker.fetch(new Request('https://app.eurocompliancestudio.com/api/scan?shop=cache-iso.myshopify.com&after=eyJwIjoyfQ', {
+      headers: { cookie: `ut_shopify_sess=${encodeURIComponent(sealed)}` },
+    }), env, ctx);
+    assert.equal(proCursor.status, 200);
+    assert.equal(proCursor.headers.get('x-ultrathink-cache'), 'MISS');
+    const proCursorBody = await proCursor.json();
+    assert.equal(proCursorBody.authenticated_admin, true);
+
+    // 4) Cold isolate L2 hit (fresh module instance -> empty L1, reads L2 caches.default)
+    const { default: coldWorker } = await import('./src/index.js?cold-l2-scan');
+    const rL2 = await coldWorker.fetch(new Request('https://app.eurocompliancestudio.com/api/scan?shop=cache-iso.myshopify.com'), env, ctx);
+    assert.equal(rL2.status, 200);
+    assert.equal(rL2.headers.get('x-ultrathink-cache'), 'HIT');
+    assert.equal(storefrontHits, 1, 'Cold isolate must serve from L2 caches.default without hitting storefront');
+
+    // 5) Authenticated scan on uncached shop NEVER populates public L1 or L2
+    const sealed2 = await sealTokenCookie({
+      shop: 'admin-only.myshopify.com', accessToken: 'shpat_secret2',
+      iat: Math.floor(now / 1000), exp: Math.floor(now / 1000) + 600,
+    }, secret);
+    const authOnly = await worker.fetch(new Request('https://app.eurocompliancestudio.com/api/scan?shop=admin-only.myshopify.com', {
+      headers: { cookie: `ut_shopify_sess=${encodeURIComponent(sealed2)}` },
+    }), env, ctx);
+    assert.equal(authOnly.status, 200);
+    assert.equal(authOnly.headers.get('x-ultrathink-cache'), 'MISS');
+    assert.equal(cacheStore.has('https://app.eurocompliancestudio.com/__edge_cache/public-scan-v1/admin-only.myshopify.com'), false);
+
+    // 6) TTL expiry after 180s -> MISS and re-fetches storefront
+    now += 181_000;
+    const rExp = await worker.fetch(new Request('https://app.eurocompliancestudio.com/api/scan?shop=cache-iso.myshopify.com'), env, ctx);
+    assert.equal(rExp.status, 200);
+    assert.equal(rExp.headers.get('x-ultrathink-cache'), 'MISS');
+    assert.equal(storefrontHits, 2);
+
+    // 7) Degraded / 503 responses are NEVER cached (advance past stale-if-error window so recall feeds truly fail)
+    now += 4_000_000;
+    let failHits = 0;
+    t.mock.method(console, 'error', () => {});
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      const s = String(url);
+      if (s.includes('economie.gouv.fr') || s.includes('saferproducts.gov')) return new Response('', { status: 503 });
+      if (s.includes('down-shop.example/products.json')) { failHits++; return new Response('', { status: 503 }); }
+      if (s.includes('degraded-recall.example/products.json')) {
+        failHits++;
+        return Response.json({ products: [{ id: 1, handle: 'mug', title: 'Mug', variants: [] }] });
+      }
+      return new Response('', { status: 404 });
+    });
+    const d1 = await worker.fetch(new Request('https://app.eurocompliancestudio.com/api/scan?shop=down-shop.example'), env, ctx);
+    const d2 = await worker.fetch(new Request('https://app.eurocompliancestudio.com/api/scan?shop=down-shop.example'), env, ctx);
+    assert.equal(d1.status, 503);
+    assert.equal(d2.status, 503);
+    assert.equal(d1.headers.get('x-ultrathink-cache'), 'MISS');
+    assert.equal(d2.headers.get('x-ultrathink-cache'), 'MISS');
+    assert.equal(cacheStore.has('https://app.eurocompliancestudio.com/__edge_cache/public-scan-v1/down-shop.example'), false);
+
+    const deg1 = await worker.fetch(new Request('https://app.eurocompliancestudio.com/api/scan?shop=degraded-recall.example'), env, ctx);
+    assert.equal(deg1.status, 200);
+    assert.equal(deg1.headers.get('x-ultrathink-cache'), 'MISS');
+    const degBody = await deg1.json();
+    assert.equal(degBody.recall_sources.some((s) => s.available !== true || s.degraded === true), true, 'Recall feeds must actually be degraded in this probe');
+    assert.equal(cacheStore.has('https://app.eurocompliancestudio.com/__edge_cache/public-scan-v1/degraded-recall.example'), false);
+    assert.equal(failHits, 3);
+  } finally {
+    globalThis.caches = origCaches;
+  }
+});
+
+test('v1.8.12 P1: security hardening — non-standard ports, rbndr.us, .myshopify.com redirect path/query pivots, proxy body timeout, and live-canary degraded gate', async (t) => {
+  // 1) sanitizeStoreDomain rejects non-standard ports, empty colon, credentials, non-HTTP(S), and rbndr.us / *.rbndr.us
+  for (const bad of [
+    'http://example.com:8080/',
+    'https://example.com:80/',
+    'http://example.com:443/',
+    'https://example.com:8443/',
+    'example.com:8080',
+    'example.com:80',
+    'example.com:',
+    'https://example.com:/',
+    'ftp://example.com/',
+    'https://user:pass@example.com/',
+    'rbndr.us',
+    '7f000001.c0a80001.rbndr.us',
+    'rebind.rbndr.us',
+  ]) {
+    assert.throws(() => sanitizeStoreDomain(bad), /Invalid public Shopify store domain/, `Expected reject for ${bad}`);
+  }
+  for (const [good, expected] of [
+    ['example.com', 'example.com'],
+    ['https://example.com/', 'example.com'],
+    ['http://example.com/', 'example.com'],
+    ['https://example.com:443/', 'example.com'],
+    ['http://example.com:80/', 'example.com'],
+    ['https://Example.COM/shop?x=1', 'example.com'],
+  ]) {
+    assert.equal(sanitizeStoreDomain(good), expected, `Expected accept for ${good}`);
+  }
+
+  // 2) .myshopify.com redirect path/query pivot rejection (and positive locale-prefixed sitemap control)
+  const blockedPivots = [
+    ['/products.json', 'https://victim.myshopify.com/admin/anything'],
+    ['/products.json', 'https://victim.myshopify.com/cart/add?id=123'],
+    ['/products.json', 'https://victim.myshopify.com/password'],
+    ['/products.json', 'https://victim.myshopify.com/products.json?evil=1'],
+    ['/sitemap.xml', 'https://victim.myshopify.com/admin/sitemap.xml'],
+    ['/sitemap.xml', 'https://victim.myshopify.com/sitemap.xml?token=leak'],
+  ];
+  for (const [entryPath, badLocation] of blockedPivots) {
+    let victimFetched = false;
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      const u = new URL(String(url));
+      if (u.hostname === 'victim.myshopify.com') { victimFetched = true; return Response.json({ products: [{ id: 1, handle: 'x', title: 'X', variants: [] }] }); }
+      if (entryPath === '/sitemap.xml' && u.pathname === '/products.json') return new Response('', { status: 404 });
+      if (u.hostname === 'pivot-src.example' && u.pathname === entryPath) {
+        return new Response(null, { status: 302, headers: { location: badLocation } });
+      }
+      return new Response('', { status: 404 });
+    });
+    const r = await scanShopifyStore('pivot-src.example');
+    assert.equal(r.catalog_source, 'none', `Pivot ${entryPath} -> ${badLocation} must fail closed`);
+    assert.equal(victimFetched, false, `Must never fetch pivoted endpoint ${badLocation}`);
+  }
+
+  // /llms.txt and /.well-known/ucp path/query pivots -> unavailable (0 fetch to victim)
+  for (const [checkPath, badLocation, field] of [
+    ['/llms.txt', 'https://victim.myshopify.com/robots.txt', 'llms_status'],
+    ['/llms.txt', 'https://victim.myshopify.com/llms.txt?pivot=1', 'llms_status'],
+    ['/.well-known/ucp', 'https://victim.myshopify.com/products.json', 'ucp_status'],
+    ['/.well-known/ucp', 'https://victim.myshopify.com/.well-known/ucp?pivot=1', 'ucp_status'],
+  ]) {
+    let victimFetched = false;
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      const u = new URL(String(url));
+      if (u.hostname.includes('economie.gouv.fr') || u.hostname.includes('saferproducts.gov')) return Response.json([]);
+      if (u.hostname === 'victim.myshopify.com') { victimFetched = true; return new Response('# Leaked\n', { status: 200 }); }
+      if (u.pathname === '/products.json') return Response.json({ products: [{ id: 1, handle: 'mug', title: 'Mug', variants: [] }] });
+      if (u.pathname === checkPath) return new Response(null, { status: 302, headers: { location: badLocation } });
+      return new Response('', { status: 404 });
+    });
+    const r = await scanShopifyStore('pivot-meta.example');
+    assert.equal(r[field], 'unavailable', `Meta pivot ${checkPath} -> ${badLocation} must be rejected`);
+    assert.equal(victimFetched, false, `Must never fetch pivoted meta endpoint ${badLocation}`);
+  }
+
+  // Positive control: .myshopify.com -> custom domain locale-prefixed /fr/sitemap.xml is ALLOWED
+  {
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      const u = new URL(String(url));
+      if (u.hostname.includes('economie.gouv.fr') || u.hostname.includes('saferproducts.gov')) return Response.json([]);
+      if (u.pathname === '/products.json') return new Response('', { status: 404 });
+      if (u.hostname === 'locale-shop.myshopify.com' && u.pathname === '/sitemap.xml') {
+        return new Response(null, { status: 301, headers: { location: 'https://locale-shop.example/fr/sitemap.xml' } });
+      }
+      if (u.hostname === 'locale-shop.example' && u.pathname === '/fr/sitemap.xml') {
+        return new Response('<urlset><url><loc>https://locale-shop.example/products/tasse</loc><image:title>Tasse</image:title></url></urlset>', { status: 200 });
+      }
+      return new Response('', { status: 404 });
+    });
+    const r = await scanShopifyStore('locale-shop.myshopify.com');
+    assert.equal(r.catalog_source, 'sitemap_products_xml');
+    assert.equal(r.products_scanned, 1);
+    assert.equal(r.product_checks[0].title, 'Tasse');
+  }
+
+  // 3) proxyStaticAsset body stream timeout aborts controller & cancels stalled body when warmColdRange === false
+  {
+    const origSetTimeout = globalThis.setTimeout;
+    t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => (ms === 30000 ? origSetTimeout(fn, 15, ...args) : origSetTimeout(fn, ms, ...args)));
+    let upstreamSignal = null;
+    let streamCanceled = false;
+    t.mock.method(globalThis, 'fetch', async (_url, opts) => {
+      upstreamSignal = opts.signal;
+      const stalledStream = new ReadableStream({
+        pull() { return new Promise(() => {}); }, // stalls forever
+        cancel() { streamCanceled = true; },
+      });
+      return new Response(stalledStream, { status: 200, headers: { 'content-type': 'video/mp4' } });
+    });
+    const res = await worker.fetch(new Request('https://app.eurocompliancestudio.com/demo.mp4'), {}, {});
+    assert.equal(res.status, 200);
+    await assert.rejects(() => res.text(), /Upstream asset stream timed out/);
+    assert.equal(upstreamSignal.aborted, true, 'AbortController must abort on stalled body timeout');
+    assert.equal(streamCanceled, true, 'Stalled upstream stream must be canceled on body timeout');
+  }
+
+  // 4) live-canary.yml snapshot gate fails explicitly on degraded === true or unavailable FR/US sources
+  {
+    const yml = fs.readFileSync(new URL('./.github/workflows/live-canary.yml', import.meta.url), 'utf8');
+    const m = yml.match(/node -e "([^"]+)" "\$SNAP"/);
+    assert.ok(m, 'live-canary.yml must contain $SNAP verification script');
+    const script = m[1];
+    const runGate = (payload) => {
+      try {
+        execFileSync(process.execPath, ['-e', script, JSON.stringify(payload)], { stdio: 'pipe' });
+        return 0;
+      } catch (err) {
+        return err.status || 1;
+      }
+    };
+    assert.equal(runGate({
+      degraded: false,
+      records: [{ source: 'FR_RAPPELCONSO' }],
+      sources: [
+        { source: 'FR_RAPPELCONSO', available: true, notices: 25 },
+        { source: 'US_CPSC', available: true, notices: 15 },
+      ],
+    }), 0, 'Healthy snapshot must pass live-canary gate');
+    assert.notEqual(runGate({
+      degraded: true,
+      records: [{ source: 'FR_RAPPELCONSO' }],
+      sources: [
+        { source: 'FR_RAPPELCONSO', available: true, notices: 25 },
+        { source: 'US_CPSC', available: true, notices: 15 },
+      ],
+    }), 0, 'degraded: true must fail live-canary gate');
+    assert.notEqual(runGate({
+      degraded: false,
+      records: [{ source: 'FR_RAPPELCONSO' }],
+      sources: [
+        { source: 'FR_RAPPELCONSO', available: true, notices: 25 },
+        { source: 'US_CPSC', available: false, notices: 0 },
+      ],
+    }), 0, 'US_CPSC available !== true must fail live-canary gate');
+    assert.notEqual(runGate({
+      degraded: false,
+      records: [{ source: 'US_CPSC' }],
+      sources: [
+        { source: 'FR_RAPPELCONSO', available: false, notices: 0 },
+        { source: 'US_CPSC', available: true, notices: 15 },
+      ],
+    }), 0, 'FR_RAPPELCONSO available !== true must fail live-canary gate');
   }
 });

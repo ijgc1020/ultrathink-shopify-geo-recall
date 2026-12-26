@@ -5,7 +5,10 @@ export function createRecallMatcher() {
   const IGNORED_BRANDS = new Set(['sans marque', 'none', 'unknown', 'generic', 'no brand', 'non renseigne']);
   return {
     normalizeBrand(value) {
-      return String(value ?? '').normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+      const s = String(value ?? '');
+      if (!s) return '';
+      if (/^[\x20-\x7e]+$/.test(s)) return s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+      return s.normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
     },
 
     numericIdentifier(raw) {
