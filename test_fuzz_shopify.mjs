@@ -801,3 +801,30 @@ test('v1.8.10 Mutant #7 & #8 boundaries: JWT CLOCK_SKEW_SEC=10, cookie opened.ia
     globalThis.caches = origCaches;
   }
 });
+
+test('v4.0 P0 regression: getPublicFile sends explicit Ultrathink User-Agent header on public storefront requests', async (t) => {
+  const seenHeaders = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const u = String(url);
+    if (u.includes('example-shop.com')) {
+      seenHeaders.push({ url: u, ua: init?.headers?.['user-agent'] || init?.headers?.['User-Agent'] || '' });
+      if (u.includes('/products.json')) {
+        return new Response(JSON.stringify({ products: [{ id: 1, handle: 'demo-mug', title: 'Demo Mug', vendor: 'Demo', variants: [] }] }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      return new Response('not found', { status: 404 });
+    }
+    if (u.includes('rappel')) return new Response(JSON.stringify({ results: [] }), { status: 200, headers: { 'content-type': 'application/json' } });
+    return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } });
+  });
+  const res = await worker.fetch(new Request('https://app.eurocompliancestudio.com/api/scan?shop=example-shop.com'), {}, { waitUntil() {} });
+  assert.equal(res.status, 200);
+  const report = await res.json();
+  assert.equal(report.products_scanned, 1);
+  assert.ok(seenHeaders.length >= 1, 'Expected at least one storefront fetch');
+  for (const req of seenHeaders) {
+    assert.match(req.ua, /^Ultrathink Labs\//, `Expected explicit Ultrathink User-Agent on ${req.url}, got: ${JSON.stringify(req.ua)}`);
+  }
+});

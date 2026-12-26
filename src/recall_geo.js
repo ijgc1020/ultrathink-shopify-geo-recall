@@ -394,7 +394,13 @@ async function getPublicFile(domain, path, accept) {
   let url = new URL('https://' + domain + path);
   for (let count = 0; count <= 3; count++) {
     const response = await fetch(url.href, {
-      redirect: 'manual', signal, headers: { 'accept-language': 'en-US,en;q=0.9', accept },
+      redirect: 'manual',
+      signal,
+      headers: {
+        'user-agent': 'Ultrathink Labs/1.8.10 (+https://app.eurocompliancestudio.com)',
+        'accept-language': 'en-US,en;q=0.9',
+        accept,
+      },
     });
     if (![301, 302, 303, 307, 308].includes(response.status)) return { response, host: url.hostname };
     cancelBody(response);
