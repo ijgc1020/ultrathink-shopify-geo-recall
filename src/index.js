@@ -1,5 +1,6 @@
 import pkg from '../package.json' with { type: 'json' };
 import { readBoundedBytes } from './bounded_read.js';
+import { buildVerifiedL2Response, deletePoisonedL2, verifyL2Envelope } from './l2_envelope.js';
 import { recallSnapshot } from './recall_feeds.js';
 /** Ultrathink GEO & Recall Shield — Production Cloudflare Worker Shopify App (0% Rev Share <$1M). */
 
@@ -43,6 +44,8 @@ const PROXY_BODY_TIMEOUT_MS = 30_000;
 const PUBLIC_SCAN_TTL_SEC = 180;
 const PUBLIC_SCAN_TTL_MS = PUBLIC_SCAN_TTL_SEC * 1000;
 const PUBLIC_SCAN_CACHE_MAX = 64;
+const PUBLIC_SCAN_CACHE_MAX_BYTES = 2 * 1024 * 1024;
+const MAX_PUBLIC_SCAN_L2_BYTES = 2 * 1024 * 1024;
 const OAUTH_TS_WINDOW_SEC = 300;
 const PUBLIC_ROOT_CACHE_CONTROL = 'public, max-age=300, s-maxage=3600, stale-while-revalidate=86400, stale-if-error=86400';
 const CLEAR_STATE_COOKIE = `${STATE_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`;
@@ -625,6 +628,7 @@ async function resolveAdminSession(request, env) {
 }
 
 const PUBLIC_SCAN_CACHE = new Map();
+let publicScanCacheBytes = 0;
 
 function isCacheablePublicScan(res) {
   if (!res || typeof res !== 'object') return false;
@@ -637,11 +641,18 @@ function isCacheablePublicScan(res) {
   return true;
 }
 
+function deletePublicScanL1(domain) {
+  const existing = PUBLIC_SCAN_CACHE.get(domain);
+  if (!existing) return;
+  PUBLIC_SCAN_CACHE.delete(domain);
+  publicScanCacheBytes = Math.max(0, publicScanCacheBytes - existing.bytes);
+}
+
 function getPublicScanL1(domain, now) {
   const entry = PUBLIC_SCAN_CACHE.get(domain);
   if (!entry) return null;
   if (entry.expMs <= now) {
-    PUBLIC_SCAN_CACHE.delete(domain);
+    deletePublicScanL1(domain);
     return null;
   }
   PUBLIC_SCAN_CACHE.delete(domain);
@@ -651,11 +662,20 @@ function getPublicScanL1(domain, now) {
 
 function setPublicScanL1(domain, data, now, expMs = now + PUBLIC_SCAN_TTL_MS) {
   if (expMs <= now) return;
-  if (PUBLIC_SCAN_CACHE.size >= PUBLIC_SCAN_CACHE_MAX) {
-    for (const [k, v] of PUBLIC_SCAN_CACHE) if (v.expMs <= now) PUBLIC_SCAN_CACHE.delete(k);
-    if (PUBLIC_SCAN_CACHE.size >= PUBLIC_SCAN_CACHE_MAX) PUBLIC_SCAN_CACHE.delete(PUBLIC_SCAN_CACHE.keys().next().value);
+  const bytes = HTML_ENC.encode(JSON.stringify(data)).byteLength;
+  deletePublicScanL1(domain);
+  if (bytes > PUBLIC_SCAN_CACHE_MAX_BYTES) return;
+  if (PUBLIC_SCAN_CACHE.size >= PUBLIC_SCAN_CACHE_MAX || publicScanCacheBytes + bytes > PUBLIC_SCAN_CACHE_MAX_BYTES) {
+    for (const [k, v] of PUBLIC_SCAN_CACHE) if (v.expMs <= now) deletePublicScanL1(k);
+    while (
+      PUBLIC_SCAN_CACHE.size > 0 &&
+      (PUBLIC_SCAN_CACHE.size >= PUBLIC_SCAN_CACHE_MAX || publicScanCacheBytes + bytes > PUBLIC_SCAN_CACHE_MAX_BYTES)
+    ) {
+      deletePublicScanL1(PUBLIC_SCAN_CACHE.keys().next().value);
+    }
   }
-  PUBLIC_SCAN_CACHE.set(domain, { data, expMs });
+  PUBLIC_SCAN_CACHE.set(domain, { data, expMs, bytes });
+  publicScanCacheBytes += bytes;
 }
 
 const APP_HTML_MEMO = new Map();
@@ -994,23 +1014,41 @@ async function handleRequest(request, env, ctx) {
           const scanCacheKey = edgeCache
             ? new Request('https://app.eurocompliancestudio.com/__edge_cache/public-scan-v1/' + encodeURIComponent(canonicalDomain))
             : null;
+          let pendingScanDelete = null;
           if (edgeCache && scanCacheKey) {
             try {
               const l2Hit = await edgeCache.match(scanCacheKey);
-              if (l2Hit && l2Hit.status === 200 && !l2Hit.headers.has('content-range')) {
-                const stored = await l2Hit.json();
-                if (
-                  stored?.data?.store_domain === canonicalDomain &&
-                  Number.isFinite(stored?.cached_at) &&
-                  now - stored.cached_at < PUBLIC_SCAN_TTL_MS &&
-                  isCacheablePublicScan(stored.data)
-                ) {
-                  const remainingExpMs = Math.min(now + PUBLIC_SCAN_TTL_MS, stored.cached_at + PUBLIC_SCAN_TTL_MS);
-                  setPublicScanL1(canonicalDomain, stored.data, now, remainingExpMs);
-                  return respond(stored.data, 200, { 'x-ultrathink-cache': 'HIT' });
+              if (l2Hit) {
+                const verified = await verifyL2Envelope(
+                  l2Hit,
+                  MAX_PUBLIC_SCAN_L2_BYTES,
+                  (stored) =>
+                    Boolean(
+                      stored && typeof stored === 'object' && !Array.isArray(stored) &&
+                      stored.data?.store_domain === canonicalDomain &&
+                      Number.isFinite(stored.cached_at) &&
+                      isCacheablePublicScan(stored.data),
+                    ),
+                );
+                if (verified.ok) {
+                  const stored = verified.data;
+                  if (now - stored.cached_at < PUBLIC_SCAN_TTL_MS) {
+                    const remainingExpMs = Math.min(now + PUBLIC_SCAN_TTL_MS, stored.cached_at + PUBLIC_SCAN_TTL_MS);
+                    setPublicScanL1(canonicalDomain, stored.data, now, remainingExpMs);
+                    return respond(stored.data, 200, { 'x-ultrathink-cache': 'HIT' });
+                  }
+                } else {
+                  deletePublicScanL1(canonicalDomain);
+                  pendingScanDelete = deletePoisonedL2(edgeCache, scanCacheKey, ctx);
+                  if (pendingScanDelete && typeof ctx?.waitUntil !== 'function') await pendingScanDelete;
+                  console.error(JSON.stringify({
+                    ts: new Date().toISOString(),
+                    level: 'warn',
+                    event: 'public_scan_l2_self_healed',
+                    domain: canonicalDomain,
+                    reason: verified.reason,
+                  }));
                 }
-              } else if (l2Hit) {
-                l2Hit.body?.cancel?.().catch?.(() => {});
               }
             } catch { /* A cache miss falls through to a live public scan. */ }
           }
@@ -1021,9 +1059,11 @@ async function handleRequest(request, env, ctx) {
             const storedAt = Date.now();
             setPublicScanL1(canonicalDomain, res, storedAt);
             if (edgeCache && scanCacheKey) {
-              const save = Promise.resolve().then(() => edgeCache.put(scanCacheKey, Response.json({ cached_at: storedAt, data: res }, {
-                headers: { 'cache-control': `public, max-age=${PUBLIC_SCAN_TTL_SEC}` },
-              }))).catch(() => {});
+              const save = (async () => {
+                if (pendingScanDelete) await pendingScanDelete;
+                const resp = await buildVerifiedL2Response({ cached_at: storedAt, data: res }, PUBLIC_SCAN_TTL_SEC);
+                await edgeCache.put(scanCacheKey, resp);
+              })().catch(() => {});
               if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(save);
               else await save;
             }

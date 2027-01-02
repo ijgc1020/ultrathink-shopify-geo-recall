@@ -710,7 +710,10 @@ test('recall_feeds retains last-good snapshot up to 3600s on refresh outage (L1 
     t.mock.method(globalThis, 'fetch', async (url) => (url.includes('economie.gouv.fr') ? mockResponse({ results: [recent] }) : unavailable()));
     const seeded = await modA.recallSnapshot();
     assert.equal(seeded.records.length, 1);
-    assert(cacheStore.has('https://app.eurocompliancestudio.com/__edge_cache/recalls-v4/FR_RAPPELCONSO'));
+    const cachedFr = cacheStore.get('https://app.eurocompliancestudio.com/__edge_cache/recalls-v5/FR_RAPPELCONSO');
+    assert(cachedFr, 'Expected recalls-v5 L2 cache entry for FR_RAPPELCONSO');
+    assert.equal(cachedFr.headers.get('x-ut-schema-v'), 'v1813');
+    assert.match(cachedFr.headers.get('x-ut-payload-sha256') || '', /^[0-9a-f]{64}$/);
 
     // Cold isolate 40 minutes later while upstream throws network error
     now = baseTime + 2400_000;

@@ -1,7 +1,7 @@
 /** Shopify Storefront + Admin GraphQL /llms.txt AI-Shopping Generator & Direct EU GPSR / US CPSC / FR RappelConso Recall Shield. */
 
 import pkg from '../package.json' with { type: 'json' };
-import { readBoundedJson as readBoundedJsonCore } from './bounded_read.js';
+import { parseRetryAfterMs, parseStrictContentLength, readBoundedJson as readBoundedJsonCore } from './bounded_read.js';
 import { isValidShopDomain } from './shopify_crypto.js';
 
 import { matchCatalogRecalls, numericIdentifier, recallSnapshot } from './recall_feeds.js';
@@ -139,8 +139,8 @@ async function fetchAdminGraphql(shop, accessToken, apiVersion, payload) {
     }
     const retryableHttp = resp.status === 0 || resp.status === 429 || resp.status === 502 || resp.status === 503 || resp.status === 504;
     if (retryableHttp && attempt === 0) {
-      const ra = Number(resp.headers.get('retry-after'));
-      const baseMs = Number.isFinite(ra) && ra > 0 ? Math.min(1200, Math.round(ra * 1000)) : 120;
+      const raMs = parseRetryAfterMs(resp.headers.get('retry-after'), 1200);
+      const baseMs = raMs !== null && raMs > 0 ? raMs : 120;
       cancelBody(resp);
       await new Promise((r) => setTimeout(r, withJitter(baseMs)));
       continue;
@@ -316,11 +316,8 @@ export function generateStoreLlmsTxt(domain, products) {
 
 async function readBoundedText(resp, maxBytes) {
   if (!resp?.body || typeof resp.body.getReader !== 'function') {
-    const clRaw = resp?.headers?.get?.('content-length');
-    if (clRaw !== null && clRaw !== undefined && clRaw !== '') {
-      const cl = Number(clRaw);
-      if (Number.isFinite(cl) && cl > maxBytes) throw new Error('Response exceeds size limit');
-    }
+    const cl = parseStrictContentLength(resp?.headers);
+    if (cl.present && (!cl.valid || cl.value > maxBytes)) throw new Error('Response exceeds size limit');
     const text = typeof resp?.text === 'function' ? await resp.text() : '';
     return text.length > maxBytes ? text.slice(0, maxBytes) : text;
   }
@@ -362,31 +359,133 @@ function toAsciiLowerSameLength(str) {
   return lower.length === str.length ? lower : str.replace(/[A-Z]+/g, (m) => m.toLowerCase());
 }
 
-/** Linear-time O(n) XML tag extractor — avoids quadratic backtracking on unclosed repeated tags. */
-function* iterXmlTagBlocks(xml, openTagLower, closeTagLower) {
-  const lower = toAsciiLowerSameLength(xml);
-  const openLen = openTagLower.length;
-  const closeLen = closeTagLower.length;
+/** Single-pass O(n) XML comment stripper: preserves <![CDATA[...]]> and skips <!-- ... --> (including <!-->/<!--->/unclosed). */
+function stripXmlComments(xml) {
+  if (!xml.includes('<!--')) return xml;
+  const len = xml.length;
+  const out = [];
+  let pos = 0;
+  let cdIdx = xml.indexOf('<![CDATA[', 0);
+  while (pos < len) {
+    const cIdx = xml.indexOf('<!--', pos);
+    if (cIdx === -1) {
+      out.push(xml.slice(pos));
+      break;
+    }
+    if (cdIdx !== -1 && cdIdx < pos) cdIdx = xml.indexOf('<![CDATA[', pos);
+    if (cdIdx !== -1 && cdIdx < cIdx) {
+      const cdEnd = xml.indexOf(']]>', cdIdx + 9);
+      if (cdEnd === -1) {
+        out.push(xml.slice(pos));
+        break;
+      }
+      out.push(xml.slice(pos, cdEnd + 3));
+      pos = cdEnd + 3;
+      continue;
+    }
+    if (cIdx > pos) out.push(xml.slice(pos, cIdx));
+    if (cIdx + 4 < len && xml.charCodeAt(cIdx + 4) === 62) {
+      pos = cIdx + 5; // <!-->
+    } else if (cIdx + 5 < len && xml.charCodeAt(cIdx + 4) === 45 && xml.charCodeAt(cIdx + 5) === 62) {
+      pos = cIdx + 6; // <!--->
+    } else {
+      const end = xml.indexOf('-->', cIdx + 4);
+      if (end === -1) break; // Unclosed comment consumes to EOF
+      pos = end + 3;
+    }
+  }
+  return out.join('');
+}
+
+function isXmlWs(code) {
+  return code === 32 || code === 9 || code === 10 || code === 13;
+}
+
+/** Find next non-self-closing opening tag `<tagName ...>` in strict O(n) monotonic scan. Returns contentStart or -1. */
+function findOpenTagContentStart(xml, lower, openPrefix, fromPos) {
+  const len = lower.length;
+  const prefixLen = openPrefix.length;
+  let pos = fromPos;
+  while (pos < len) {
+    const start = lower.indexOf(openPrefix, pos);
+    if (start === -1) return -1;
+    const afterName = start + prefixLen;
+    if (afterName >= len) return -1;
+    const ch = lower.charCodeAt(afterName);
+    if (ch === 62) return afterName + 1; // '>'
+    if (ch === 47) { // '/'
+      pos = afterName + 1 < len && lower.charCodeAt(afterName + 1) === 62 ? afterName + 2 : afterName + 1;
+      continue;
+    }
+    if (!isXmlWs(ch)) {
+      pos = afterName;
+      continue;
+    }
+    // Quote-aware scan for closing '>' of start tag. On EOF without '>', terminate to preserve strict O(n).
+    let i = afterName + 1;
+    let quote = 0;
+    while (i < len) {
+      const c = xml.charCodeAt(i);
+      if (quote) {
+        if (c === quote) quote = 0;
+      } else if (c === 34 || c === 39) {
+        quote = c;
+      } else if (c === 62) {
+        break;
+      }
+      i++;
+    }
+    if (i >= len) return -1;
+    if (xml.charCodeAt(i - 1) === 47) { // self-closing <tag attr="x" />
+      pos = i + 1;
+      continue;
+    }
+    return i + 1;
+  }
+  return -1;
+}
+
+/** Find closing tag `</tagName>` (with optional XML whitespace before '>') in strict O(n) monotonic scan. */
+function findCloseTag(lower, closePrefix, fromPos) {
+  const len = lower.length;
+  const prefixLen = closePrefix.length;
+  let pos = fromPos;
+  while (pos < len) {
+    const end = lower.indexOf(closePrefix, pos);
+    if (end === -1) return null;
+    let j = end + prefixLen;
+    while (j < len && isXmlWs(lower.charCodeAt(j))) j++;
+    if (j < len && lower.charCodeAt(j) === 62) return { end, nextPos: j + 1 };
+    pos = j;
+  }
+  return null;
+}
+
+/** Linear-time O(n) XML tag extractor — supports attributes/whitespace, skips comments, avoids re-lowercasing per block. */
+function* iterXmlTagBlocks(xml, tagNameLower, preLower = null) {
+  const cleanXml = preLower === null ? stripXmlComments(xml) : xml;
+  const lower = preLower === null ? toAsciiLowerSameLength(cleanXml) : preLower;
+  const openPrefix = '<' + tagNameLower;
+  const closePrefix = '</' + tagNameLower;
   let pos = 0;
   while (pos < lower.length) {
-    const start = lower.indexOf(openTagLower, pos);
-    if (start === -1) break;
-    const contentStart = start + openLen;
-    const end = lower.indexOf(closeTagLower, contentStart);
-    if (end === -1) break;
-    yield xml.slice(contentStart, end);
-    pos = end + closeLen;
+    const contentStart = findOpenTagContentStart(cleanXml, lower, openPrefix, pos);
+    if (contentStart === -1) break;
+    const close = findCloseTag(lower, closePrefix, contentStart);
+    if (!close) break;
+    yield { raw: cleanXml.slice(contentStart, close.end), lower: lower.slice(contentStart, close.end) };
+    pos = close.nextPos;
   }
 }
 
-function extractFirstXmlTag(xml, openTagLower, closeTagLower) {
-  const lower = toAsciiLowerSameLength(xml);
-  const start = lower.indexOf(openTagLower);
-  if (start === -1) return null;
-  const contentStart = start + openTagLower.length;
-  const end = lower.indexOf(closeTagLower, contentStart);
-  if (end === -1) return null;
-  return xml.slice(contentStart, end);
+function extractFirstXmlTag(xml, tagNameLower, preLower = null) {
+  const cleanXml = preLower === null ? stripXmlComments(xml) : xml;
+  const lower = preLower === null ? toAsciiLowerSameLength(cleanXml) : preLower;
+  const contentStart = findOpenTagContentStart(cleanXml, lower, '<' + tagNameLower, 0);
+  if (contentStart === -1) return null;
+  const close = findCloseTag(lower, '</' + tagNameLower, contentStart);
+  if (!close) return null;
+  return cleanXml.slice(contentStart, close.end);
 }
 
 function decodeTitleWithCdata(raw) {
@@ -410,8 +509,8 @@ function decodeTitleWithCdata(raw) {
   return out.trim().slice(0, 512);
 }
 
-function storeLocation(block, domain) {
-  const rawLoc = extractFirstXmlTag(block, '<loc>', '</loc>');
+function storeLocation(block, domain, blockLower = null) {
+  const rawLoc = extractFirstXmlTag(block, 'loc', blockLower);
   const loc = rawLoc ? rawLoc.trim() : '';
   if (!loc || loc.includes('<')) return null;
   try {
@@ -424,8 +523,10 @@ function storeLocation(block, domain) {
 
 /** Follow only a product sitemap advertised by the same storefront. Keep bounded queries and canonical host intact. */
 function productSitemapTarget(xml, domain) {
-  for (const block of iterXmlTagBlocks(xml, '<sitemap>', '</sitemap>')) {
-    const url = storeLocation(block, domain);
+  const cleanXml = stripXmlComments(xml);
+  const lowerXml = toAsciiLowerSameLength(cleanXml);
+  for (const { raw, lower } of iterXmlTagBlocks(cleanXml, 'sitemap', lowerXml)) {
+    const url = storeLocation(raw, domain, lower);
     if (url && LOCALE_PRODUCT_SITEMAP_PATH_RE.test(url.pathname) && url.search.length <= 512) {
       let host;
       try {
@@ -473,15 +574,17 @@ function decodeXmlEntities(value) {
 function parseProductsFromSitemap(xml, domain) {
   const seen = new Set();
   const out = [];
-  for (const block of iterXmlTagBlocks(xml, '<url>', '</url>')) {
-    const url = storeLocation(block, domain);
+  const cleanXml = stripXmlComments(xml);
+  const lowerXml = toAsciiLowerSameLength(cleanXml);
+  for (const { raw, lower } of iterXmlTagBlocks(cleanXml, 'url', lowerXml)) {
+    const url = storeLocation(raw, domain, lower);
     const path = url?.pathname.match(/\/products\/([^/]+)\/?$/i);
     if (!path) continue;
     let handle;
     try { handle = decodeURIComponent(path[1]); } catch { continue; }
     if (!publishable({ handle }) || seen.has(handle)) continue;
     seen.add(handle);
-    const rawTitleMatch = extractFirstXmlTag(block, '<image:title>', '</image:title>');
+    const rawTitleMatch = extractFirstXmlTag(raw, 'image:title', lower);
     const title = rawTitleMatch ? decodeTitleWithCdata(rawTitleMatch) : '';
     out.push({ id: handle, handle, title: title || handle.replace(/-/g, ' '), vendor: '', variants: [] });
     if (out.length >= MAX_SITEMAP_PRODUCTS) break;
@@ -516,13 +619,18 @@ async function sitemapCatalog(domain, prodStatus) {
   return products.length ? { products, catalogSource: 'sitemap_products_xml', prodStatus, host: finalHost } : null;
 }
 
-function isAllowedRedirectHost(pinnedCustomApex, fromHost, toHost) {
+function isAllowedRedirectHost(pinnedCustomApex, pinnedMyshopifyHost, fromHost, toHost) {
+  if (fromHost === toHost) return true;
+  const fromIsMyshopify = isValidShopDomain(fromHost);
+  const toIsMyshopify = isValidShopDomain(toHost);
+  if (toIsMyshopify) {
+    return pinnedMyshopifyHost === null || toHost === pinnedMyshopifyHost;
+  }
   const fromApex = fromHost.replace(/^www\./, '');
   const toApex = toHost.replace(/^www\./, '');
-  if (fromApex === toApex) return true;
-  if (isValidShopDomain(toHost)) return true;
-  if (isValidShopDomain(fromHost)) {
-    return pinnedCustomApex === null || toApex === pinnedCustomApex;
+  if (!fromIsMyshopify && fromApex === toApex) return true;
+  if (fromIsMyshopify) {
+    return !toHost.endsWith('.myshopify.com') && (pinnedCustomApex === null || toApex === pinnedCustomApex);
   }
   return false;
 }
@@ -547,12 +655,13 @@ function isAllowedRedirectPath(initialUrl, nextUrl) {
   return nextPath === initPath && nextUrl.search === initialUrl.search;
 }
 
-/** Storefront redirects may move between apex/www or a custom domain and .myshopify.com without pivoting host or discovery path. */
+/** Storefront redirects may move between apex/www or a single pinned custom domain and a single pinned .myshopify.com store. */
 async function getPublicFile(domain, path, accept) {
   const signal = AbortSignal.timeout(UPSTREAM_FETCH_TIMEOUT_MS);
   const initialUrl = new URL('https://' + domain + path);
   let url = initialUrl;
   let pinnedCustomApex = isValidShopDomain(url.hostname) ? null : url.hostname.replace(/^www\./, '');
+  let pinnedMyshopifyHost = isValidShopDomain(url.hostname) ? url.hostname : null;
   for (let count = 0; count <= 3; count++) {
     const response = await fetch(url.href, {
       redirect: 'manual',
@@ -581,13 +690,16 @@ async function getPublicFile(domain, path, accept) {
       nextUrl.password ||
       nextUrl.port ||
       nextHost !== nextUrl.hostname ||
-      !isAllowedRedirectHost(pinnedCustomApex, url.hostname, nextHost) ||
+      !isAllowedRedirectHost(pinnedCustomApex, pinnedMyshopifyHost, url.hostname, nextHost) ||
       !isAllowedRedirectPath(initialUrl, nextUrl)
     ) {
       return null;
     }
     if (pinnedCustomApex === null && !isValidShopDomain(nextHost)) {
       pinnedCustomApex = nextHost.replace(/^www\./, '');
+    }
+    if (pinnedMyshopifyHost === null && isValidShopDomain(nextHost)) {
+      pinnedMyshopifyHost = nextHost;
     }
     url = nextUrl;
   }

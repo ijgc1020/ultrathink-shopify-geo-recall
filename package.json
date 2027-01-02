@@ -1,11 +1,11 @@
 {
   "name": "ultrathink-shopify-geo-recall",
-  "version": "1.8.12",
+  "version": "1.8.13",
   "scripts": {
     "minify:ui": "node scripts/minify_ui.mjs",
     "check:ui": "node scripts/minify_ui.mjs --check",
-    "test:offline": "node --test test_catalog.mjs test_recovery.mjs test_fuzz_shopify.mjs",
-    "test": "node --test test_catalog.mjs test_recovery.mjs test_fuzz_shopify.mjs && node test_shopify_app.mjs"
+    "test:offline": "node --test test_catalog.mjs test_recovery.mjs test_fuzz_shopify.mjs test_v1813_blood.mjs",
+    "test": "node --test test_catalog.mjs test_recovery.mjs test_fuzz_shopify.mjs test_v1813_blood.mjs && node test_shopify_app.mjs"
   },
   "type": "module",
   "private": true

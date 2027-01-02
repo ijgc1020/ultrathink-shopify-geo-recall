@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import test from 'node:test';
 import pkg from './package.json' with { type: 'json' };
 import worker, { parseByteRange } from './src/index.js';
+import { parseRetryAfterMs, parseStrictContentLength, readBoundedBytes } from './src/bounded_read.js';
 import { createRecallMatcher } from './src/recall_matcher.js';
 import { buildScanReport, fetchActiveAppSubscriptions, sanitizeStoreDomain, scanShopifyStore } from './src/recall_geo.js';
 import { sealTokenCookie, verifySessionTokenJwtDetailed } from './src/shopify_crypto.js';
@@ -1367,9 +1368,10 @@ test('v1.8.12 P1: RappelConso &select projection and CPSC 45d initial -> 180d fa
     const frUrl = seenUrls.find((u) => u.includes('economie.gouv.fr'));
     const cpscUrls = seenUrls.filter((u) => u.includes('saferproducts.gov'));
     assert.ok(
-      frUrl.includes('&select=gtin,identification_produits,numero_fiche,marque_produit,libelle,lien_vers_la_fiche_rappel,date_publication'),
-      `RappelConso URL must include &select projection, got: ${frUrl}`,
+      frUrl.includes('&select=identification_produits,numero_fiche,marque_produit,libelle,lien_vers_la_fiche_rappel,date_publication'),
+      `RappelConso URL must include valid &select projection without gtin, got: ${frUrl}`,
     );
+    assert.equal(frUrl.includes('select=gtin'), false, `RappelConso URL must NEVER request non-existent gtin column, got: ${frUrl}`);
     assert.equal(cpscUrls.length, 1, `Expected 1 CPSC fetch when 45d returns >=15 usable records, got ${cpscUrls.length}`);
     assert.ok(cpscUrls[0].includes('RecallDateStart=2026-11-11&RecallDateEnd=2026-12-26'), `Expected 45d start 2026-11-11, got: ${cpscUrls[0]}`);
     assert.equal(snap.sources[1].available, true);
@@ -1803,5 +1805,344 @@ test('v1.8.12 P1: security hardening — non-standard ports, rbndr.us, .myshopif
         { source: 'US_CPSC', available: true, notices: 15 },
       ],
     }), 0, 'FR_RAPPELCONSO available !== true must fail live-canary gate');
+  }
+});
+
+test('v1.8.12 Scout 2 hardening: XML attributes/comments O(n), pinned .myshopify.com redirects, strict Content-Length, JWT duplicate keys, L1 cache byte budget, and strict Retry-After', async (t) => {
+  // 1) [P1] Sitemap XML parser: attributes + whitespace + quote-aware '>' + XML comments (incl. <!-->/<!--->/unclosed) + CDATA preservation + strict O(n)
+  {
+    const attrSitemapIndex = [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">',
+      '  <!-- <sitemap><loc>https://xml-hardened.example/sitemap_products_99.xml</loc></sitemap> -->',
+      '  <!--><!---><sitemap xml:lang="en" data-gt="1>0">',
+      '    <loc xml:space="preserve" data-q=\'a>b\'>https://xml-hardened.example/sitemap_products_1.xml</loc>',
+      '  </sitemap >',
+      '</sitemapindex>',
+    ].join('\n');
+    const attrProductSitemap = [
+      '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:image="http://www.google.com/schemas/sitemap-image/1.1">',
+      '  <!-- <url><loc>https://xml-hardened.example/products/commented-ghost</loc><image:title>Ghost</image:title></url> -->',
+      '  <!--><url/>',
+      '  <url attr="self" />',
+      '  <urls><loc>https://xml-hardened.example/products/wrong-tag</loc></urls>',
+      '  <!---><url xml:lang="en" data-expr="x>y">',
+      '    <location>https://xml-hardened.example/products/wrong-loc</location>',
+      '    <!-- <loc>https://xml-hardened.example/products/commented-loc</loc> -->',
+      '    <loc xml:space="preserve">https://xml-hardened.example/products/artisan-mug</loc>',
+      '    <image:title xml:lang="en" data-tip="a>b"><![CDATA[Artisan <!-- keep --> Mug]]></image:title >',
+      '  </url >',
+      '  <!-- <url><loc>https://xml-hardened.example/products/unclosed-comment-ghost</loc><image:title>Unclosed</image:title></url>',
+    ].join('\n');
+    const fetchedPaths = [];
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      const u = new URL(String(url));
+      if (u.hostname.includes('economie.gouv.fr') || u.hostname.includes('saferproducts.gov')) return Response.json([]);
+      fetchedPaths.push(u.pathname);
+      if (u.pathname === '/products.json') return new Response('', { status: 404 });
+      if (u.pathname === '/sitemap.xml') return new Response(attrSitemapIndex, { status: 200 });
+      if (u.pathname === '/sitemap_products_1.xml') return new Response(attrProductSitemap, { status: 200 });
+      return new Response('', { status: 404 });
+    });
+    const r = await scanShopifyStore('xml-hardened.example');
+    assert.equal(r.catalog_source, 'sitemap_products_xml');
+    assert.equal(r.products_scanned, 1, 'Commented, self-closing, wrong-tag, and unclosed-comment URLs must be ignored');
+    assert.equal(r.product_checks[0].title, 'Artisan <!-- keep --> Mug');
+    assert.ok(fetchedPaths.includes('/sitemap_products_1.xml'));
+    assert.ok(!fetchedPaths.includes('/sitemap_products_99.xml'), 'Commented-out sitemap index entry must never be fetched');
+  }
+
+  // Adversarial O(n) torture on unclosed attribute tags, unclosed quotes, and repeated <!--> / <!--
+  {
+    const tortures = [
+      '<url '.repeat(25_000),
+      '<url a="'.repeat(15_000),
+      '<!-->'.repeat(25_000) + '<url><loc>https://torture-xml.example/products/ok</loc></url>',
+      '<!--'.repeat(30_000),
+    ];
+    for (const payload of tortures) {
+      t.mock.method(globalThis, 'fetch', async (url) => {
+        const u = new URL(String(url));
+        if (u.hostname.includes('economie.gouv.fr') || u.hostname.includes('saferproducts.gov')) return Response.json([]);
+        if (u.pathname === '/sitemap.xml') return new Response(payload, { status: 200 });
+        return new Response('', { status: 404 });
+      });
+      const t0 = performance.now();
+      const r = await scanShopifyStore('torture-xml.example');
+      const dt = performance.now() - t0;
+      assert.ok(dt < 80, `Adversarial XML torture took ${dt.toFixed(2)}ms (expected <80ms; O(n^2) takes >1500ms)`);
+      if (payload.includes('/products/ok')) {
+        assert.equal(r.products_scanned, 1);
+      } else {
+        assert.equal(r.catalog_source, 'none');
+      }
+    }
+  }
+
+  // 2) [P1] Pinned .myshopify.com & custom domain redirect scope
+  {
+    const blockedChains = [
+      // shopA.myshopify.com -> shopB.myshopify.com (cross-store myshopify hop)
+      {
+        start: 'shop-a.myshopify.com',
+        hops: { 'shop-a.myshopify.com': 'https://shop-b.myshopify.com/products.json?limit=25' },
+        forbiddenHost: 'shop-b.myshopify.com',
+      },
+      // shopA.myshopify.com -> brand.example -> victim.example (custom domain pivot)
+      {
+        start: 'shop-a.myshopify.com',
+        hops: {
+          'shop-a.myshopify.com': 'https://brand-a.example/products.json?limit=25',
+          'brand-a.example': 'https://victim-b.example/products.json?limit=25',
+        },
+        forbiddenHost: 'victim-b.example',
+      },
+      // shopA.myshopify.com -> brand.example -> shopB.myshopify.com (2-hop cross-myshopify pivot)
+      {
+        start: 'shop-a.myshopify.com',
+        hops: {
+          'shop-a.myshopify.com': 'https://brand-a.example/products.json?limit=25',
+          'brand-a.example': 'https://shop-b.myshopify.com/products.json?limit=25',
+        },
+        forbiddenHost: 'shop-b.myshopify.com',
+      },
+      // brand.example -> shopA.myshopify.com -> shopB.myshopify.com (myshopify pinned on hop 1)
+      {
+        start: 'brand-a.example',
+        hops: {
+          'brand-a.example': 'https://shop-a.myshopify.com/products.json?limit=25',
+          'shop-a.myshopify.com': 'https://shop-b.myshopify.com/products.json?limit=25',
+        },
+        forbiddenHost: 'shop-b.myshopify.com',
+      },
+      // shopA.myshopify.com -> www.shop-a.myshopify.com (invalid myshopify subdomain)
+      {
+        start: 'shop-a.myshopify.com',
+        hops: { 'shop-a.myshopify.com': 'https://www.shop-a.myshopify.com/products.json?limit=25' },
+        forbiddenHost: 'www.shop-a.myshopify.com',
+      },
+    ];
+    for (const chain of blockedChains) {
+      let hitForbidden = false;
+      t.mock.method(globalThis, 'fetch', async (url) => {
+        const u = new URL(String(url));
+        if (u.hostname === chain.forbiddenHost) {
+          hitForbidden = true;
+          return Response.json({ products: [{ id: 1, handle: 'leaked', title: 'Leaked', variants: [] }] });
+        }
+        if (chain.hops[u.hostname] && u.pathname === '/products.json') {
+          return new Response(null, { status: 302, headers: { location: chain.hops[u.hostname] } });
+        }
+        return new Response('', { status: 404 });
+      });
+      const r = await scanShopifyStore(chain.start);
+      assert.equal(r.catalog_source, 'none', `Redirect chain from ${chain.start} to ${chain.forbiddenHost} must fail closed`);
+      assert.equal(hitForbidden, false, `Must never fetch forbidden redirect target ${chain.forbiddenHost}`);
+    }
+
+    // Positive control: shopA.myshopify.com -> brand.example -> www.brand.example is ALLOWED and pins brand.example
+    t.mock.method(globalThis, 'fetch', async (url) => {
+      const u = new URL(String(url));
+      if (u.hostname.includes('economie.gouv.fr') || u.hostname.includes('saferproducts.gov')) return Response.json([]);
+      if (u.hostname === 'shop-good.myshopify.com' && u.pathname === '/products.json') {
+        return new Response(null, { status: 301, headers: { location: 'https://good-brand.example/products.json?limit=25' } });
+      }
+      if (u.hostname === 'good-brand.example' && u.pathname === '/products.json') {
+        return new Response(null, { status: 301, headers: { location: 'https://www.good-brand.example/products.json?limit=25' } });
+      }
+      if (u.hostname === 'www.good-brand.example' && u.pathname === '/products.json') {
+        return Response.json({ products: [{ id: 1, handle: 'mug', title: 'Good Mug', variants: [] }] });
+      }
+      return new Response('', { status: 404 });
+    });
+    const okRedir = await scanShopifyStore('shop-good.myshopify.com');
+    assert.equal(okRedir.catalog_source, 'products_json');
+    assert.equal(okRedir.products_scanned, 1);
+    assert.ok(okRedir.generated_llms_txt.includes('https://www.good-brand.example/products/mug'));
+  }
+
+  // 3a) [P2] parseStrictContentLength & readBoundedBytes pre-read and post-read integrity
+  {
+    const mkHdrs = (cl, ce) => {
+      const h = new Headers();
+      if (cl !== undefined) h.set('content-length', cl);
+      if (ce !== undefined) h.set('content-encoding', ce);
+      return h;
+    };
+    assert.deepEqual(parseStrictContentLength(new Headers()), { present: false, valid: true, value: null });
+    assert.deepEqual(parseStrictContentLength(mkHdrs('12')), { present: true, valid: true, value: 12 });
+    assert.deepEqual(parseStrictContentLength(mkHdrs('12, 12')), { present: true, valid: true, value: 12 });
+    for (const badCl of ['', '0x100', '10, 20', '-5', '10.5', '1e2', '10\u00a0', '12, ', '99999999999999999999999']) {
+      assert.equal(parseStrictContentLength(mkHdrs(badCl)).valid, false, `Must reject invalid Content-Length: ${JSON.stringify(badCl)}`);
+      const res = await readBoundedBytes({ headers: mkHdrs(badCl), text: async () => 'hello' }, 1024);
+      assert.equal(res, null, `readBoundedBytes must reject invalid Content-Length: ${JSON.stringify(badCl)}`);
+    }
+    // Identical comma-joined with matching uncompressed body succeeds
+    const matchStream = new Response('hello world!', { headers: { 'content-length': '12, 12' } });
+    const okBuf = await readBoundedBytes(matchStream, 1024);
+    assert.equal(okBuf?.byteLength, 12);
+
+    // Post-read mismatch on uncompressed stream -> null
+    const shortStream = new ReadableStream({
+      start(c) { c.enqueue(new TextEncoder().encode('hi')); c.close(); },
+    });
+    assert.equal(await readBoundedBytes(new Response(shortStream, { headers: { 'content-length': '10' } }), 1024), null);
+    // Post-read mismatch on non-stream fallback with content-encoding: identity -> null
+    assert.equal(await readBoundedBytes({ headers: mkHdrs('10', 'identity'), text: async () => 'hi' }, 1024), null);
+    // Compressed response (content-encoding: gzip) allows decoded size != wire Content-Length
+    const gzipBuf = await readBoundedBytes({ headers: mkHdrs('5', 'gzip'), text: async () => 'decompressed-body' }, 1024);
+    assert.equal(gzipBuf?.byteLength, 17);
+  }
+
+  // 3b) [P2] verifySessionTokenJwtDetailed rejects duplicate JSON keys in header & payload (plain + unicode-escaped)
+  {
+    const secret = 'jwt-dup-secret-32-chars-minimum!!';
+    const b64uStr = (s) => Buffer.from(s, 'utf8').toString('base64url');
+    const signRaw = (hdrJson, payJson) => {
+      const data = `${b64uStr(hdrJson)}.${b64uStr(payJson)}`;
+      const sig = crypto.createHmac('sha256', secret).update(data).digest('base64url');
+      return `${data}.${sig}`;
+    };
+    const nowSec = Math.floor(Date.now() / 1000);
+    const validHdr = '{"alg":"HS256","typ":"JWT"}';
+    const validPay = JSON.stringify({
+      aud: 'cid-dup',
+      dest: 'https://dup-shop.myshopify.com',
+      iss: 'https://dup-shop.myshopify.com/admin',
+      sub: '1',
+      exp: nowSec + 300,
+    });
+    assert.equal((await verifySessionTokenJwtDetailed(signRaw(validHdr, validPay), 'cid-dup', secret, nowSec)).ok, true);
+
+    const badTokens = [
+      signRaw('{"alg":"none","alg":"HS256"}', validPay),
+      signRaw('{"alg":"none","\\u0061lg":"HS256"}', validPay),
+      signRaw(validHdr, `{"aud":"evil","aud":"cid-dup","dest":"https://dup-shop.myshopify.com","iss":"https://dup-shop.myshopify.com/admin","sub":"1","exp":${nowSec + 300}}`),
+      signRaw(validHdr, `{"aud":"evil","\\u0061ud":"cid-dup","dest":"https://dup-shop.myshopify.com","iss":"https://dup-shop.myshopify.com/admin","sub":"1","exp":${nowSec + 300}}`),
+      signRaw(validHdr, `{"aud":"cid-dup","dest":"https://dup-shop.myshopify.com","iss":"https://dup-shop.myshopify.com/admin","meta":{"x":1,"x":2},"sub":"1","exp":${nowSec + 300}}`),
+    ];
+    for (const tok of badTokens) {
+      const res = await verifySessionTokenJwtDetailed(tok, 'cid-dup', secret, nowSec);
+      assert.equal(res.ok, false, 'Duplicate JSON key JWT must be rejected');
+      assert.equal(res.reason, 'duplicate_json_key');
+    }
+  }
+
+  // 3c) [P2] PUBLIC_SCAN_CACHE enforces 2 MiB byte budget well before 64-entry count limit
+  {
+    const origCaches = globalThis.caches;
+    globalThis.caches = undefined; // isolate L1 memory cache
+    const fakeNow = Date.now() + 10_000_000; // bypass any cached recall_feeds snapshot from earlier tests
+    t.mock.method(Date, 'now', () => fakeNow);
+    try {
+      const hits = new Map();
+      // 25 products x 25 matching FR recalls -> ~220 KiB+ per scan (> 2 MiB across ~10 shops, far below 64 max entries)
+      const bigTitle = 'B'.repeat(500);
+      const bigProducts = Array.from({ length: 25 }, (_, i) => ({
+        id: i + 1,
+        handle: `budget-item-${i}-${'h'.repeat(180)}`,
+        title: `BudgetBrand ${bigTitle}`,
+        vendor: 'BudgetBrand',
+        variants: Array.from({ length: 10 }, (_, j) => ({ barcode: `0000000000${String(i * 10 + j).padStart(3, '0')}` })),
+      }));
+      const bigRecallRows = Array.from({ length: 25 }, (_, i) => ({
+        gtin: '',
+        identification_produits: [],
+        numero_fiche: `FR-${i}-${'R'.repeat(80)}`,
+        marque_produit: 'BudgetBrand',
+        libelle: `Budget recall notice ${'X'.repeat(400)}`,
+        lien_vers_la_fiche_rappel: `https://rappel.conso.gouv.fr/fiche-rappel/${i}`,
+        date_publication: '2026-12-20',
+      }));
+      t.mock.method(globalThis, 'fetch', async (url) => {
+        const u = new URL(String(url));
+        if (u.hostname.includes('economie.gouv.fr')) return Response.json({ total_count: 25, results: bigRecallRows });
+        if (u.hostname.includes('saferproducts.gov')) {
+          return Response.json([{
+            RecallID: 1,
+            RecallNumber: '26-001',
+            RecallDate: new Date(fakeNow).toISOString().slice(0, 19),
+            Title: 'Budget US Recall',
+            URL: 'https://www.cpsc.gov/Recalls/26-001',
+            Manufacturers: [{ Name: 'OtherMaker' }],
+            Products: [],
+            ProductUPCs: [],
+          }]);
+        }
+        if (u.pathname === '/products.json') {
+          hits.set(u.hostname, (hits.get(u.hostname) || 0) + 1);
+          return Response.json({ products: bigProducts });
+        }
+        if (u.pathname === '/llms.txt') return new Response('# Store\n- Ok\n', { status: 200 });
+        if (u.pathname === '/.well-known/ucp') return Response.json({ ucp: { version: '2026-08-25' } });
+        return new Response('', { status: 404 });
+      });
+      const firstShop = 'byte-budget-0.myshopify.com';
+      const r0 = await worker.fetch(new Request(`https://app.eurocompliancestudio.com/api/scan?shop=${firstShop}`), {}, {});
+      assert.equal(r0.status, 200);
+      assert.equal(r0.headers.get('x-ultrathink-cache'), 'MISS');
+      const r0Text = await r0.text();
+      const entryBytes = Buffer.byteLength(r0Text, 'utf8');
+      assert.ok(entryBytes > 150_000, `Fixture scan should be substantial (~200KB+), got ${entryBytes} bytes`);
+
+      // Immediately re-querying firstShop hits L1
+      const r0Hit = await worker.fetch(new Request(`https://app.eurocompliancestudio.com/api/scan?shop=${firstShop}`), {}, {});
+      assert.equal(r0Hit.headers.get('x-ultrathink-cache'), 'HIT');
+      assert.equal(hits.get(firstShop), 1);
+
+      // Insert enough distinct shops to exceed 2 MiB (well under 64 entries)
+      const needed = Math.ceil((2 * 1024 * 1024) / entryBytes) + 2;
+      assert.ok(needed < 32, `Expected byte-budget eviction well below 64 entries, needed=${needed}`);
+      for (let i = 1; i <= needed; i++) {
+        const res = await worker.fetch(new Request(`https://app.eurocompliancestudio.com/api/scan?shop=byte-budget-${i}.myshopify.com`), {}, {});
+        assert.equal(res.status, 200);
+      }
+      // First shop MUST have been evicted by byte budget despite total entries < 64
+      const r0After = await worker.fetch(new Request(`https://app.eurocompliancestudio.com/api/scan?shop=${firstShop}`), {}, {});
+      assert.equal(r0After.headers.get('x-ultrathink-cache'), 'MISS', 'Oldest L1 entry must be evicted once 2 MiB byte budget is exceeded');
+      assert.equal(hits.get(firstShop), 2);
+    } finally {
+      globalThis.caches = origCaches;
+    }
+  }
+
+  // 3d) [P2] Hardened parseRetryAfterMs (strict integer delta-seconds + RFC 9110 HTTP-date + bounded cap)
+  {
+    const nowMs = Date.parse('2026-12-25T12:00:00.000Z');
+    assert.equal(parseRetryAfterMs('0', 1200, nowMs), 0);
+    assert.equal(parseRetryAfterMs('1', 1200, nowMs), 1000);
+    assert.equal(parseRetryAfterMs('999999', 1200, nowMs), 1200);
+    assert.equal(parseRetryAfterMs('Fri, 25 Dec 2026 12:00:01 GMT', 1200, nowMs), 1000);
+    assert.equal(parseRetryAfterMs('Fri, 25 Dec 2026 12:05:00 GMT', 1200, nowMs), 1200);
+    assert.equal(parseRetryAfterMs('Fri, 25 Dec 2026 11:59:55 GMT', 1200, nowMs), 0);
+    assert.equal(parseRetryAfterMs('Friday, 25-Dec-26 12:00:01 GMT', 1200, nowMs), 1000);
+    assert.equal(parseRetryAfterMs('Fri Dec 25 12:00:01 2026', 1200, nowMs), 1000);
+    for (const badRa of ['1.5', '-2', '0x10', '1e2', '+1', 'Sun, 31 Feb 2027 12:00:00 GMT', 'Fri, 25 Dec 2026 25:00:00 GMT', '', null, 'not-a-date']) {
+      assert.equal(parseRetryAfterMs(badRa, 1200, nowMs), null, `Must reject invalid Retry-After: ${JSON.stringify(badRa)}`);
+    }
+    // Live Admin GraphQL retry with HTTP-date Retry-After succeeds cleanly
+    const origSetTimeout = globalThis.setTimeout;
+    const seenDelays = [];
+    t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+      if (typeof ms === 'number' && ms >= 100 && ms <= 1500) {
+        seenDelays.push(ms);
+        return origSetTimeout(fn, 0, ...args);
+      }
+      return origSetTimeout(fn, ms, ...args);
+    });
+    let calls = 0;
+    t.mock.method(globalThis, 'fetch', async () => {
+      if (++calls === 1) {
+        return new Response('Rate limited', {
+          status: 429,
+          headers: { 'retry-after': new Date(Date.now() + 5000).toUTCString() },
+        });
+      }
+      return Response.json({ data: { currentAppInstallation: { activeSubscriptions: [] } } });
+    });
+    const subRes = await fetchActiveAppSubscriptions('ra-date.myshopify.com', 'tok');
+    assert.equal(subRes.is_pro, false);
+    assert.equal(calls, 2);
+    assert.ok(seenDelays.some((d) => d >= 1200 && d <= 1500), `HTTP-date Retry-After should cap base at 1200ms (+jitter<=1500ms), got ${JSON.stringify(seenDelays)}`);
   }
 });

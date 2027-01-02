@@ -1,5 +1,9 @@
-import { readBoundedJson } from './bounded_read.js';
+import { parseRetryAfterMs, readBoundedJson } from './bounded_read.js';
+import { L2_SCHEMA_VERSION, buildVerifiedL2Response, deletePoisonedL2, verifyL2Envelope } from './l2_envelope.js';
 import { createRecallMatcher } from './recall_matcher.js';
+
+export { L2_SCHEMA_VERSION };
+export const RECALL_L2_CACHE_PREFIX = 'https://app.eurocompliancestudio.com/__edge_cache/recalls-v5/';
 
 const matcher = createRecallMatcher();
 export const numericIdentifier = (value) => matcher.numericIdentifier(value);
@@ -20,22 +24,37 @@ const utcDay = (time) => new Date(time).toISOString().slice(0, 10);
 const memory = new Map();
 
 function jitteredDelayMs(retryAfterHeader, baseMs = 80) {
-  const ra = Number(retryAfterHeader);
-  const base = Number.isFinite(ra) && ra > 0 ? Math.min(1000, Math.round(ra * 1000)) : baseMs;
+  const raMs = parseRetryAfterMs(retryAfterHeader, 1000);
+  const base = raMs !== null && raMs > 0 ? raMs : baseMs;
   return Math.min(1200, base + Math.floor(Math.random() * 80));
 }
 
-async function fetchFeedWithRetry(url) {
-  for (let attempt = 0; attempt < 2; attempt++) {
+export function stripSelectParam(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    if (!parsed.searchParams.has('select')) return null;
+    parsed.searchParams.delete('select');
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchFeedWithRetry(url, source = '') {
+  let activeUrl = url;
+  let transientRetries = 0;
+  let schemaDriftRetried = false;
+  while (true) {
     let response;
     try {
-      response = await fetch(url, {
+      response = await fetch(activeUrl, {
         headers: { accept: 'application/json', 'user-agent': 'UltrathinkShopifyApp/2.0' },
         redirect: 'manual',
         signal: AbortSignal.timeout(TIMEOUT_MS),
       });
     } catch (err) {
-      if (attempt === 0 && err?.name !== 'AbortError' && err?.name !== 'TimeoutError') {
+      if (transientRetries === 0 && err?.name !== 'AbortError' && err?.name !== 'TimeoutError') {
+        transientRetries++;
         await new Promise((r) => setTimeout(r, jitteredDelayMs(null, 80)));
         continue;
       }
@@ -50,7 +69,25 @@ async function fetchFeedWithRetry(url) {
       response.body?.cancel?.().catch?.(() => {});
       throw new Error(`Recall feed redirect rejected (${response.status || 'opaque'})`);
     }
-    if (RETRYABLE_FEED_STATUSES.has(response.status) && attempt === 0) {
+    if (response.status === 400 && !schemaDriftRetried) {
+      const strippedUrl = stripSelectParam(activeUrl);
+      if (strippedUrl) {
+        schemaDriftRetried = true;
+        response.body?.cancel?.().catch?.(() => {});
+        console.error(JSON.stringify({
+          ts: new Date().toISOString(),
+          level: 'warn',
+          event: 'self_healed_schema_drift',
+          source: source || 'unknown',
+          status: 400,
+          action: 'stripped_select_projection',
+        }));
+        activeUrl = strippedUrl;
+        continue;
+      }
+    }
+    if (RETRYABLE_FEED_STATUSES.has(response.status) && transientRetries === 0) {
+      transientRetries++;
       const waitMs = jitteredDelayMs(response.headers?.get?.('retry-after'), 80);
       response.body?.cancel?.().catch?.(() => {});
       await new Promise((r) => setTimeout(r, waitMs));
@@ -58,7 +95,6 @@ async function fetchFeedWithRetry(url) {
     }
     return response;
   }
-  return null;
 }
 
 const MAX_FEED_BYTES = 2 * 1024 * 1024;
@@ -128,7 +164,7 @@ function parseAmerican(data, now, limit, lookbackMs = CPSC_FALLBACK_LOOKBACK_MS)
 const feeds = [
   {
     source: 'FR_RAPPELCONSO', name: 'RappelConso', parse: parseFrench,
-    url: () => 'https://data.economie.gouv.fr/api/explore/v2.1/catalog/datasets/rappelconso-v2-gtin-espaces/records?limit=25&order_by=date_publication%20desc&select=gtin,identification_produits,numero_fiche,marque_produit,libelle,lien_vers_la_fiche_rappel,date_publication',
+    url: () => 'https://data.economie.gouv.fr/api/explore/v2.1/catalog/datasets/rappelconso-v2-gtin-espaces/records?limit=25&order_by=date_publication%20desc&select=identification_produits,numero_fiche,marque_produit,libelle,lien_vers_la_fiche_rappel,date_publication',
   },
   {
     source: 'US_CPSC', name: 'CPSC', parse: parseAmerican, limit: 15,
@@ -150,17 +186,30 @@ async function readFeed(feed, ctx) {
   const memo = memory.get(feed.source);
   if (memo && now < (memo.next_check_at ?? (memo.fetched_at + (memo.available ? MEMORY_TTL_MS : RETRY_MS)))) return memo;
 
-  const l1Fallback = memo && memo.available && memo.rows.length && now - memo.fetched_at <= STALE_IF_ERROR_MS ? memo : null;
+  let l1Fallback = memo && memo.available && memo.rows.length && now - memo.fetched_at <= STALE_IF_ERROR_MS ? memo : null;
   let l2Fallback = null;
+  let pendingDelete = null;
 
   const cache = globalThis.caches?.default;
-  const key = new Request('https://app.eurocompliancestudio.com/__edge_cache/recalls-v4/' + feed.source);
+  const key = new Request(RECALL_L2_CACHE_PREFIX + feed.source);
   if (cache) {
     try {
       const hit = await cache.match(key);
-      if (hit && hit.status === 200 && !hit.headers.has('content-range')) {
-        const stored = await hit.json();
-        if (stored?.source === feed.source && Array.isArray(stored.rows)) {
+      if (hit) {
+        const verified = await verifyL2Envelope(
+          hit,
+          MAX_FEED_BYTES,
+          (stored) =>
+            Boolean(
+              stored && typeof stored === 'object' && !Array.isArray(stored) &&
+              stored.source === feed.source &&
+              Number.isFinite(stored.fetched_at) &&
+              Array.isArray(stored.rows) &&
+              stored.rows.every((r) => r && typeof r === 'object' && !Array.isArray(r) && Array.isArray(r.gtins)),
+            ),
+        );
+        if (verified.ok) {
+          const stored = verified.data;
           const age = now - stored.fetched_at;
           if (age < EDGE_TTL_SEC * 1000) {
             return remember({
@@ -171,9 +220,20 @@ async function readFeed(feed, ctx) {
           if (stored.rows.length && age <= STALE_IF_ERROR_MS) {
             l2Fallback = stored;
           }
+        } else {
+          // Deterministic Blood self-healing: evict L1 shadow + delete poisoned L2 entry, then fall through to upstream.
+          memory.delete(feed.source);
+          l1Fallback = null;
+          pendingDelete = deletePoisonedL2(cache, key, ctx);
+          if (pendingDelete && typeof ctx?.waitUntil !== 'function') await pendingDelete;
+          console.error(JSON.stringify({
+            ts: new Date().toISOString(),
+            level: 'warn',
+            event: 'recall_l2_self_healed',
+            source: feed.source,
+            reason: verified.reason,
+          }));
         }
-      } else if (hit) {
-        hit.body?.cancel?.().catch?.(() => {});
       }
     } catch { /* A cache miss must fall through to the source. */ }
   }
@@ -216,7 +276,7 @@ async function readFeed(feed, ctx) {
     next_check_at: now + MEMORY_TTL_MS,
   };
   const fetchAndParse = async (lookbackMs) => {
-    const response = await fetchFeedWithRetry(feed.url(now, lookbackMs));
+    const response = await fetchFeedWithRetry(feed.url(now, lookbackMs), feed.source);
     const cfMitigated = String(response?.headers?.get?.('cf-mitigated') || '').trim().toLowerCase();
     if (!response || response.status !== 200 || response.headers?.has?.('content-range') || cfMitigated === 'challenge') {
       response?.body?.cancel?.().catch?.(() => {});
@@ -265,10 +325,12 @@ async function readFeed(feed, ctx) {
 
   if (cache && snapshot.rows.length) {
     const { next_check_at: _nc, ...toCache } = snapshot;
-    const save = Promise.resolve().then(() => cache.put(key, Response.json(toCache, {
-      headers: { 'cache-control': 'public, max-age=' + STALE_IF_ERROR_SEC },
-    }))).catch(() => {});
-    if (ctx?.waitUntil) ctx.waitUntil(save);
+    const save = (async () => {
+      if (pendingDelete) await pendingDelete;
+      const resp = await buildVerifiedL2Response(toCache, STALE_IF_ERROR_SEC);
+      await cache.put(key, resp);
+    })().catch(() => {});
+    if (typeof ctx?.waitUntil === 'function') ctx.waitUntil(save);
     else await save;
   }
   return remember(snapshot);

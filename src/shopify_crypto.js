@@ -136,6 +136,43 @@ function parseCleanHttpsUrl(raw) {
   }
 }
 
+function hasRepeatedJsonKeys(text) {
+  const objects = [];
+  const len = text.length;
+  for (let i = 0; i < len; i++) {
+    const code = text.charCodeAt(i);
+    if (code === 123) objects.push(new Set()); // '{'
+    else if (code === 125) objects.pop(); // '}'
+    else if (code === 34) { // '"'
+      const start = i;
+      let hasEscape = false;
+      while (i + 1 < len) {
+        const ch = text.charCodeAt(++i);
+        if (ch === 34) break;
+        if (ch === 92) { hasEscape = true; i++; }
+      }
+      let next = i + 1;
+      while (next < len) {
+        const w = text.charCodeAt(next);
+        if (w !== 32 && w !== 9 && w !== 10 && w !== 13) break;
+        next++;
+      }
+      if (text.charCodeAt(next) !== 58) { i = next - 1; continue; } // ':'
+      let key;
+      try {
+        key = hasEscape ? JSON.parse(text.slice(start, i + 1)) : text.slice(start + 1, i);
+      } catch {
+        return true;
+      }
+      const keys = objects[objects.length - 1];
+      if (!keys || keys.has(key)) return true;
+      keys.add(key);
+      i = next;
+    }
+  }
+  return false;
+}
+
 export async function verifySessionTokenJwtDetailed(jwt, apiKey, rawSecret, nowSec = Math.floor(Date.now() / 1000)) {
   const secret = typeof rawSecret === 'string' ? rawSecret.trim() : '';
   const cleanApiKey = typeof apiKey === 'string' ? apiKey.trim() : '';
@@ -153,9 +190,16 @@ export async function verifySessionTokenJwtDetailed(jwt, apiKey, rawSecret, nowS
     const hdrBytes = base64UrlToBytes(hdrB64);
     const payBytes = base64UrlToBytes(payB64);
     if (!hdrBytes || !payBytes) return { ok: false, reason: 'payload_parse_error' };
-    if (JSON.parse(DEC.decode(hdrBytes))?.alg !== 'HS256') return { ok: false, reason: 'unsupported_alg' };
-    const payload = JSON.parse(DEC.decode(payBytes));
-    if (payload?.aud !== cleanApiKey) return { ok: false, reason: 'aud_mismatch' };
+    const hdrText = DEC.decode(hdrBytes);
+    const payText = DEC.decode(payBytes);
+    const hdr = JSON.parse(hdrText);
+    if (!hdr || typeof hdr !== 'object' || Array.isArray(hdr)) return { ok: false, reason: 'payload_parse_error' };
+    if (hasRepeatedJsonKeys(hdrText)) return { ok: false, reason: 'duplicate_json_key' };
+    if (hdr.alg !== 'HS256') return { ok: false, reason: 'unsupported_alg' };
+    const payload = JSON.parse(payText);
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return { ok: false, reason: 'payload_parse_error' };
+    if (hasRepeatedJsonKeys(payText)) return { ok: false, reason: 'duplicate_json_key' };
+    if (payload.aud !== cleanApiKey) return { ok: false, reason: 'aud_mismatch' };
     if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp) || payload.exp <= nowSec - CLOCK_SKEW_SEC) {
       return { ok: false, reason: 'expired' };
     }
